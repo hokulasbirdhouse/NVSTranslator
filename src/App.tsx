@@ -1,0 +1,1334 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import {
+  BRANCH_MASKS,
+  CURVE_TILES,
+  CurveKind,
+  EDGE_TILES,
+  NORMAL_NODE_TILES,
+  OFF_EDGE_TILES,
+  OFF_NODE_TILES,
+  OPEN_END_TILES,
+  getRailSprite,
+  loadAllRailTiles,
+} from './railTiles';
+
+// --- Types ---
+
+type Vector = { x: number; y: number };
+
+export type Direction = 'e' | 'w' | 's' | 'n' | 'ne' | 'nw' | 'se' | 'sw';
+
+export const DIR_VECTORS: Record<Direction, Vector> = {
+  e:  { x: 0.5, y: 0 },
+  w:  { x: -0.5, y: 0 },
+  n:  { x: 0, y: 0.5 },
+  s:  { x: 0, y: -0.5 },
+  ne: { x: 0.5, y: 0.5 },
+  nw: { x: -0.5, y: 0.5 },
+  se: { x: 0.5, y: -0.5 },
+  sw: { x: -0.5, y: -0.5 },
+};
+
+export function vecToDir(dx: number, dy: number): Direction | null {
+  const sx = Math.sign(dx);
+  const sy = Math.sign(dy);
+  if (sx === 1 && sy === 0) return 'e';
+  if (sx === -1 && sy === 0) return 'w';
+  if (sx === 0 && sy === 1) return 'n';
+  if (sx === 0 && sy === -1) return 's';
+  if (sx === 1 && sy === 1) return 'ne';
+  if (sx === -1 && sy === 1) return 'nw';
+  if (sx === 1 && sy === -1) return 'se';
+  if (sx === -1 && sy === -1) return 'sw';
+  return null;
+}
+
+type NodeAttr = {
+  isOpen?: boolean;
+  isBranch?: boolean;
+  branchOn?: Vector;
+  branchOff?: Vector;
+  branchOnOpen?: boolean;
+  branchOffOpen?: boolean;
+  branchOnDirections?: Direction[];
+  branchOffDirections?: Direction[];
+  hasBlock?: 'left' | 'right';
+  curve?: 'up' | 'down';
+  blockPrefix?: string;
+  directions?: Direction[];
+};
+
+type PathNode = {
+  pos: Vector;
+  attr: NodeAttr;
+};
+
+type RailPath = PathNode[];
+
+const DIR_BITS: Record<Direction, number> = {
+  n: 1,
+  ne: 2,
+  e: 4,
+  se: 8,
+  s: 16,
+  sw: 32,
+  w: 64,
+  nw: 128,
+};
+
+const ALL_DIRS: Direction[] = ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw'];
+const BIT_ORDER = [1, 2, 4, 8, 16, 32, 64, 128];
+
+const getCurveGeometry = (p1: Vector, p2: Vector, curve: 'up' | 'down') => {
+  const dx = p2.x - p1.x;
+  const dy = p2.y - p1.y;
+  if (Math.abs(dx) !== 2 || Math.abs(dy) !== 2) return null;
+
+  let ctrlX: number;
+  let ctrlY: number;
+  if (curve === 'up') {
+    if (p1.y > p2.y) {
+      ctrlX = p2.x;
+      ctrlY = p1.y;
+    } else {
+      ctrlX = p1.x;
+      ctrlY = p2.y;
+    }
+  } else {
+    if (p1.y < p2.y) {
+      ctrlX = p2.x;
+      ctrlY = p1.y;
+    } else {
+      ctrlX = p1.x;
+      ctrlY = p2.y;
+    }
+  }
+
+  const cx = Math.round((p1.x + p2.x) / 2);
+  const cy = Math.round((p1.y + p2.y) / 2);
+  const ox = ctrlX - cx;
+  const oy = ctrlY - cy;
+
+  let kind: CurveKind;
+  if (ox === 1 && oy === 1) kind = 'ne';
+  else if (ox === -1 && oy === 1) kind = 'nw';
+  else if (ox === 1 && oy === -1) kind = 'se';
+  else kind = 'sw';
+
+  const dir1 = vecToDir(ctrlX - p1.x, ctrlY - p1.y);
+  const dir2 = vecToDir(ctrlX - p2.x, ctrlY - p2.y);
+
+  return { cx, cy, ctrlX, ctrlY, kind, dir1, dir2 };
+};
+
+// --- Constants ---
+
+const GRID_SIZE = 40; // 1b = 40px
+
+// --- Parser Logic ---
+
+interface ParseResult {
+  origin: Vector;
+  paths: RailPath[];
+  requestedOrigin?: { x?: number; y?: number };
+}
+
+const parseNVS = (code: string): ParseResult => {
+  const cleanCode = code.replace(/\s+/g, '');
+  let origin: Vector = { x: 0, y: 0 };
+  let requestedOrigin: { x?: number; y?: number } = {};
+  let pathsCode = cleanCode;
+
+  // 1. Extract Origin
+  const originMatch = cleanCode.match(/^(\((-?\d+),(-?\d+)\)|(-?\d+))?\//);
+  if (originMatch) {
+    if (originMatch[2] && originMatch[3]) {
+      const rx = parseInt(originMatch[2]);
+      const ry = parseInt(originMatch[3]);
+      origin = { x: rx, y: ry };
+      requestedOrigin = { x: rx, y: ry };
+    } else if (originMatch[4]) {
+      const ry = parseInt(originMatch[4]);
+      origin = { x: 0, y: ry };
+      requestedOrigin = { y: ry };
+    }
+    pathsCode = cleanCode.substring(originMatch[0].length);
+  }
+
+  const pathStrings = pathsCode.split(';').filter(s => s.length > 0);
+  const paths: RailPath[] = [];
+  let lastPathEnd: Vector = { x: 0, y: 0 };
+
+  pathStrings.forEach((pathStr) => {
+    const railPath: RailPath = [];
+    let currentPos: Vector = { ...lastPathEnd };
+
+    // Find start relative coordinate
+    const startMatch = pathStr.match(/^\((-?\d+),(-?\d+)\)/);
+    if (startMatch) {
+      currentPos = { 
+        x: lastPathEnd.x + parseInt(startMatch[1]), 
+        y: lastPathEnd.y + parseInt(startMatch[2]) 
+      };
+      railPath.push({ pos: { ...currentPos }, attr: {} });
+      pathStr = pathStr.substring(startMatch[0].length);
+    }
+
+    // Process segments and flags
+    const tokenRegex = /(\[.*?\]\^\d+)|(b\[.*?\])|(\(-?\d+,-?\d+\))|(ne|nw|se|sw|[ewsn])|(\*|\^|_|[A-Z]?[←→])/g;
+    let match;
+    
+    while ((match = tokenRegex.exec(pathStr)) !== null) {
+      const token = match[0];
+      const lastNode = railPath[railPath.length - 1];
+
+      if (token.startsWith('[')) {
+        // Repetition logic
+        const repMatch = token.match(/\[(.*?)\]\^(\d+)/);
+        if (repMatch) {
+          const subContent = repMatch[1];
+          const count = parseInt(repMatch[2]);
+          const subTokens = subContent.match(/(\(-?\d+,-?\d+\))|(ne|nw|se|sw|[ewsn])|(\*|\^|_|[A-Z]?[←→])/g) || [];
+          
+          for (let i = 0; i < count; i++) {
+            subTokens.forEach(subToken => {
+              const nextLast = railPath[railPath.length - 1];
+              if (subToken.startsWith('(')) {
+                const vec = parseVector(subToken);
+                currentPos = { x: currentPos.x + vec.x, y: currentPos.y + vec.y };
+                railPath.push({ pos: { ...currentPos }, attr: {} });
+              } else if (/^(ne|nw|se|sw|[ewsn])$/.test(subToken)) {
+                if (nextLast) {
+                  if (!nextLast.attr.directions) nextLast.attr.directions = [];
+                  nextLast.attr.directions.push(subToken as Direction);
+                }
+              } else if (subToken === '*') {
+                if (nextLast) nextLast.attr.isOpen = true;
+              } else if (subToken === '^' || subToken === '_') {
+                if (nextLast) nextLast.attr.curve = subToken === '^' ? 'up' : 'down';
+              } else if (subToken.endsWith('←') || subToken.endsWith('→')) {
+                const isLeft = subToken.endsWith('←');
+                const prefix = subToken.length > 1 ? subToken[0] : undefined;
+                if (nextLast) {
+                  nextLast.attr.hasBlock = isLeft ? 'left' : 'right';
+                  nextLast.attr.blockPrefix = prefix;
+                }
+              }
+            });
+          }
+        }
+      } else if (token.startsWith('b[')) {
+        // Branch logic
+        const inner = token.slice(2, -1);
+        const coordMatches = [...inner.matchAll(/\((-?\d+),(-?\d+)\)([^()]*)/g)];
+        if (coordMatches.length >= 2 && lastNode) {
+          lastNode.attr.isBranch = true;
+
+          // Branch 1 (ON)
+          const m1 = coordMatches[0];
+          lastNode.attr.branchOn = { x: parseInt(m1[1]), y: parseInt(m1[2]) };
+          const mod1 = m1[3] || '';
+          lastNode.attr.branchOnOpen = mod1.includes('*');
+          const dirs1 = [...mod1.matchAll(/ne|nw|se|sw|[ewsn]/g)].map(m => m[0] as Direction);
+          if (dirs1.length > 0) lastNode.attr.branchOnDirections = dirs1;
+
+          // Branch 2 (OFF)
+          const m2 = coordMatches[1];
+          lastNode.attr.branchOff = { x: parseInt(m2[1]), y: parseInt(m2[2]) };
+          const mod2 = m2[3] || '';
+          lastNode.attr.branchOffOpen = mod2.includes('*');
+          const dirs2 = [...mod2.matchAll(/ne|nw|se|sw|[ewsn]/g)].map(m => m[0] as Direction);
+          if (dirs2.length > 0) lastNode.attr.branchOffDirections = dirs2;
+        }
+      } else if (token.startsWith('(')) {
+        const vec = parseVector(token);
+        const absDx = Math.abs(vec.x);
+        const absDy = Math.abs(vec.y);
+        
+        // Decompose (±2k, ±2k), (±2k, 0), (0, ±2k) into multiple (±2, ±2/0) segments
+        if ((absDx === absDy || absDx === 0 || absDy === 0) && absDx % 2 === 0 && absDy % 2 === 0) {
+          const k = Math.max(absDx, absDy) / 2;
+          if (k > 0) {
+            const stepX = vec.x / k;
+            const stepY = vec.y / k;
+            for (let i = 0; i < k; i++) {
+              currentPos = { x: currentPos.x + stepX, y: currentPos.y + stepY };
+              railPath.push({ pos: { ...currentPos }, attr: {} });
+            }
+          }
+        } else {
+          // Fallback for other vectors
+          currentPos = { x: currentPos.x + vec.x, y: currentPos.y + vec.y };
+          railPath.push({ pos: { ...currentPos }, attr: {} });
+        }
+      } else if (/^(ne|nw|se|sw|[ewsn])$/.test(token)) {
+        if (lastNode) {
+          if (!lastNode.attr.directions) lastNode.attr.directions = [];
+          lastNode.attr.directions.push(token as Direction);
+        }
+      } else if (token === '*') {
+        if (lastNode) lastNode.attr.isOpen = true;
+      } else if (token === '^' || token === '_') {
+        if (lastNode) lastNode.attr.curve = token === '^' ? 'up' : 'down';
+      } else if (token.endsWith('←') || token.endsWith('→')) {
+        const isLeft = token.endsWith('←');
+        const prefix = token.length > 1 ? token[0] : undefined;
+        if (lastNode) {
+          lastNode.attr.hasBlock = isLeft ? 'left' : 'right';
+          lastNode.attr.blockPrefix = prefix;
+        }
+      }
+    }
+    if (railPath.length > 0) {
+      lastPathEnd = railPath[railPath.length - 1].pos;
+    }
+    paths.push(railPath);
+  });
+
+  return { origin, paths, requestedOrigin };
+};
+
+const parseVector = (s: string): Vector => {
+  const m = s.match(/\((-?\d+),(-?\d+)\)/);
+  return m ? { x: parseInt(m[1]), y: parseInt(m[2]) } : { x: 0, y: 0 };
+};
+
+// --- Main Component ---
+
+export default function App() {
+  const [code, setCode] = useState<string>('7/(0,0)*W→(-2,0)W←_(2,-2)(2,2)*;(1,0)*(0,2)^(-2,2)*;(-1,1)*(0,-4)*');
+  const [scaleLevel, setScaleLevel] = useState<0.5 | 1 | 2>(1);
+  const scaleLevelRef = useRef<0.5 | 1 | 2>(1);
+  const [mapMode, setMapMode] = useState<'horizontal' | 'vertical'>('horizontal');
+  const [zoom, setZoom] = useState(1);
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+  const dragStart = useRef({ x: 0, y: 0 });
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({ width: 1200, height: 600 });
+  const [tilesReady, setTilesReady] = useState(false);
+
+  useEffect(() => {
+    loadAllRailTiles().then(() => {
+      setTilesReady(true);
+    });
+  }, []);
+
+  const mapBounds = useMemo(() => {
+    return mapMode === 'horizontal' 
+      ? { minX: 1, maxX: 240, minY: 1, maxY: 27 }
+      : { minX: 1, maxX: 48, minY: 1, maxY: 168 };
+  }, [mapMode]);
+
+  // --- Auto-scale and Initial View ---
+
+  const updateClampedOffset = (newX: number, newY: number, currentZoom: number = zoom) => {
+    const container = containerRef.current;
+    if (!container) return;
+    const { width, height } = container.getBoundingClientRect();
+    const size = GRID_SIZE * currentZoom;
+    
+    // Grid bounds in px
+    const gridMinX = (mapBounds.minX - 0.5) * size;
+    const gridMaxX = (mapBounds.maxX + 0.5) * size;
+    const gridMinY = (mapBounds.minY - 0.5) * size;
+    const gridMaxY = (mapBounds.maxY + 0.5) * size;
+
+    // Stricter margin: we require most of the grid to be on screen.
+    const margin = 200;
+
+    let minXLimit = -gridMaxX + margin;
+    let maxXLimit = width - gridMinX - margin;
+    let minYLimit = margin + gridMinY;
+    let maxYLimit = height + gridMaxY - margin;
+
+    // Support centering if the range is inverted (stricter)
+    if (minXLimit > maxXLimit) {
+      const mid = (minXLimit + maxXLimit) / 2;
+      minXLimit = maxXLimit = mid;
+    }
+    if (minYLimit > maxYLimit) {
+      const mid = (minYLimit + maxYLimit) / 2;
+      minYLimit = maxYLimit = mid;
+    }
+
+    setOffset({ 
+      x: Math.max(minXLimit, Math.min(maxXLimit, newX)), 
+      y: Math.max(minYLimit, Math.min(maxYLimit, newY)) 
+    });
+  };
+
+  const applyScale = (nextLevel: 0.5 | 1 | 2) => {
+    const container = containerRef.current;
+    if (!container) return;
+    const { width, height } = container.getBoundingClientRect();
+    if (width <= 0 || height <= 0) return;
+
+    const baseSize = Math.min(width / 24, height / 14);
+    const newZoom = (baseSize / GRID_SIZE) * nextLevel;
+
+    const oldPxPerGrid = GRID_SIZE * zoom;
+    const newPxPerGrid = GRID_SIZE * newZoom;
+    const centerGridX = (width / 2 - offset.x) / oldPxPerGrid;
+    const centerGridY = (offset.y - height / 2) / oldPxPerGrid;
+
+    const newOffsetX = width / 2 - centerGridX * newPxPerGrid;
+    const newOffsetY = height / 2 + centerGridY * newPxPerGrid;
+
+    scaleLevelRef.current = nextLevel;
+    setScaleLevel(nextLevel);
+    setZoom(newZoom);
+    updateClampedOffset(newOffsetX, newOffsetY, newZoom);
+  };
+
+  const resetView = (targetLevel: 0.5 | 1 | 2 = 1) => {
+    const container = containerRef.current;
+    if (!container) return;
+    const { width, height } = container.getBoundingClientRect();
+    if (width <= 0 || height <= 0) return;
+
+    // Field of view at normal (1x): 24x14 blocks
+    const baseSize = Math.min(width / 24, height / 14);
+    const size = baseSize * targetLevel;
+    const newZoom = size / GRID_SIZE;
+
+    const leftMargin = (width - 24 * baseSize) / 2;
+    const topMargin = (height - 14 * baseSize) / 2;
+
+    const targetX = leftMargin - 0.5 * size;
+    const targetY = topMargin + (14 * baseSize + 0.5 * size);
+
+    scaleLevelRef.current = targetLevel;
+    setScaleLevel(targetLevel);
+    setZoom(newZoom);
+    updateClampedOffset(targetX, targetY, newZoom);
+  };
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const syncSize = () => {
+      const rect = container.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setCanvasSize({ width: Math.floor(rect.width), height: Math.floor(rect.height) });
+      }
+    };
+
+    const handleResize = () => {
+      syncSize();
+      resetView(scaleLevelRef.current);
+    };
+
+    syncSize();
+    const observer = new ResizeObserver(() => {
+      syncSize();
+    });
+    observer.observe(container);
+
+    resetView(scaleLevelRef.current);
+    window.addEventListener('resize', handleResize);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [mapMode]);
+
+  const { origin, paths, warning, usedPrefixes } = useMemo(() => {
+    try {
+      const raw = parseNVS(code);
+      if (raw.paths.length === 0) return { ...raw, warning: "", usedPrefixes: [] };
+
+      // 1. Convert all nodes to absolute coordinates first
+      const absolutePaths = raw.paths.map(path => 
+        path.map(node => ({
+          ...node,
+          pos: {
+            x: raw.origin.x + node.pos.x,
+            y: raw.origin.y + node.pos.y
+          }
+        }))
+      );
+
+      // 2. Find global bounds of absolute coordinates
+      let minX = Infinity, maxX = -Infinity;
+      let minY = Infinity, maxY = -Infinity;
+      absolutePaths.forEach(path => {
+        path.forEach(node => {
+          if (node.pos.x < minX) minX = node.pos.x;
+          if (node.pos.x > maxX) maxX = node.pos.x;
+          if (node.pos.y < minY) minY = node.pos.y;
+          if (node.pos.y > maxY) maxY = node.pos.y;
+        });
+      });
+
+      const bounds = mapMode === 'horizontal' 
+        ? { minX: 1, maxX: 240, minY: 1, maxY: 27 }
+        : { minX: 1, maxX: 48, minY: 1, maxY: 168 };
+
+      // 3. Calculate Shifts
+      let shiftX = 0;
+      let shiftY = 0;
+      let warning = "";
+
+      // Y Shift: Always ensure minY >= 1
+      if (minY < 1) {
+        shiftY = 1 - minY;
+        if (raw.requestedOrigin?.y !== undefined) {
+          warning = `警告: 指定されたY座標 ${raw.requestedOrigin.y} ではパスが正の領域に収まりません。`;
+        }
+      }
+      // Check if maxY exceeds bounds after shift
+      if (maxY + shiftY > bounds.maxY) {
+        warning = (warning ? warning + " " : "") + "警告: ノードが方眼の垂直範囲外にはみ出しています。";
+      }
+
+      // X Shift
+      if (raw.requestedOrigin && raw.requestedOrigin.x !== undefined) {
+        // Fixed X origin provided
+        if (minX < 1) {
+          shiftX = 1 - minX;
+          warning = (warning ? warning + " " : "") + `警告: 指定されたX座標 ${raw.requestedOrigin.x} ではパスが正の領域に収まりません。`;
+        }
+        if (maxX + shiftX > bounds.maxX) {
+          warning = (warning ? warning + " " : "") + "警告: ノードが方眼の水平範囲外にはみ出しています。";
+        }
+      } else {
+        // Flexible X origin (numeric-only or no origin)
+        // Ensure minX >= 1
+        shiftX = minX < 1 ? 1 - minX : 0;
+        // If it exceeds maxX, try to shift left
+        if (maxX + shiftX > bounds.maxX) {
+          const over = (maxX + shiftX) - bounds.maxX;
+          const canShiftLeft = (minX + shiftX) - 1;
+          const actualShiftLeft = Math.min(over, canShiftLeft);
+          shiftX -= actualShiftLeft;
+          
+          // If still exceeds maxX after shifting left as much as possible
+          if (maxX + shiftX > bounds.maxX) {
+            warning = (warning ? warning + " " : "") + "警告: ノードが方眼の水平範囲外にはみ出しています。";
+          }
+        }
+      }
+
+      const normalizedPaths = absolutePaths.map(path => 
+        path.map(node => ({
+          ...node,
+          pos: {
+            x: node.pos.x + shiftX,
+            y: node.pos.y + shiftY
+          }
+        }))
+      );
+
+      const usedPrefixesSet = new Set<string>();
+      normalizedPaths.forEach(path => {
+        path.forEach(node => {
+          if (node.attr.blockPrefix && node.attr.blockPrefix !== 'N') {
+            usedPrefixesSet.add(node.attr.blockPrefix);
+          }
+        });
+      });
+      const usedPrefixes = Array.from(usedPrefixesSet).sort();
+
+      return { origin: raw.origin, paths: normalizedPaths, warning, usedPrefixes };
+    } catch (e) {
+      console.error("Parse error", e);
+      return { origin: { x: 0, y: 0 }, paths: [], warning: "", usedPrefixes: [] };
+    }
+  }, [code, mapMode]);
+
+  // --- Rendering ---
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    // Clear 
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    
+    const size = GRID_SIZE * zoom;
+    
+    // 1. Draw Map area background and grid lines
+    const gridAreaX = offset.x + (mapBounds.minX - 0.5) * size;
+    const gridAreaY = offset.y - (mapBounds.maxY + 0.5) * size;
+    const gridAreaW = (mapBounds.maxX - mapBounds.minX + 1) * size;
+    const gridAreaH = (mapBounds.maxY - mapBounds.minY + 1) * size;
+
+    // Fill grid area with #93BBEC background
+    ctx.fillStyle = '#93BBEC';
+    ctx.fillRect(gridAreaX, gridAreaY, gridAreaW, gridAreaH);
+
+    // Save and clip for grid lines
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(gridAreaX, gridAreaY, gridAreaW, gridAreaH);
+    ctx.clip();
+    
+    const thickWidth = size / 10;
+    const normalWidth = scaleLevel === 0.5 ? 0.75 : 1.5;
+    
+    // Draw vertical lines
+    for (let x = mapBounds.minX; x <= mapBounds.maxX + 1; x++) {
+      const canvasX = offset.x + (x - 0.5) * size;
+      if (canvasX < gridAreaX - 1 || canvasX > gridAreaX + gridAreaW + 1) continue;
+
+      let isThick = false;
+      if (mapMode === 'horizontal' && (x - 1) % 24 === 0) isThick = true;
+      if (mapMode === 'vertical' && x === 25) isThick = true;
+
+      ctx.strokeStyle = isThick ? '#94a3b8' : '#475569';
+      ctx.lineWidth = isThick ? thickWidth : normalWidth;
+      
+      ctx.beginPath();
+      ctx.moveTo(canvasX, gridAreaY);
+      ctx.lineTo(canvasX, gridAreaY + gridAreaH);
+      ctx.stroke();
+    }
+
+    // Draw horizontal lines
+    for (let y = mapBounds.minY; y <= mapBounds.maxY + 1; y++) {
+      const canvasY = offset.y - (y - 0.5) * size;
+      if (canvasY < gridAreaY - 1 || canvasY > gridAreaY + gridAreaH + 1) continue;
+
+      let isThick = false;
+      if (mapMode === 'vertical' && (y - 1) % 14 === 0) isThick = true;
+      if (mapMode === 'horizontal' && y === 15) isThick = true;
+
+      ctx.strokeStyle = isThick ? '#94a3b8' : '#475569';
+      ctx.lineWidth = isThick ? thickWidth : normalWidth;
+      
+      ctx.beginPath();
+      ctx.moveTo(gridAreaX, canvasY);
+      ctx.lineTo(gridAreaX + gridAreaW, canvasY);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Draw Map Border
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = scaleLevel === 0.5 ? 1 : 2;
+    ctx.strokeRect(gridAreaX, gridAreaY, gridAreaW, gridAreaH);
+
+    // 2. Collect existing rail stubs (half-block segments occupied by rails)
+    const existingRailStubs = new Set<string>();
+
+    paths.forEach((path) => {
+      for (let i = 0; i < path.length - 1; i++) {
+        const n1 = path[i];
+        const n2 = path[i + 1];
+        if (n1.attr.curve) {
+          const cg = getCurveGeometry(n1.pos, n2.pos, n1.attr.curve);
+          if (cg) {
+            if (cg.dir1) existingRailStubs.add(`${n1.pos.x},${n1.pos.y}_${cg.dir1}`);
+            if (cg.dir2) existingRailStubs.add(`${n2.pos.x},${n2.pos.y}_${cg.dir2}`);
+          }
+        } else {
+          const dx = n2.pos.x - n1.pos.x;
+          const dy = n2.pos.y - n1.pos.y;
+          const steps = Math.max(Math.abs(dx), Math.abs(dy));
+          if (steps > 0) {
+            const stepX = dx / steps;
+            const stepY = dy / steps;
+            for (let s = 0; s < steps; s++) {
+              const curX = Math.round(n1.pos.x + s * stepX);
+              const curY = Math.round(n1.pos.y + s * stepY);
+              const fwd = vecToDir(stepX, stepY);
+              if (fwd) existingRailStubs.add(`${curX},${curY}_${fwd}`);
+            }
+            for (let s = 1; s <= steps; s++) {
+              const curX = Math.round(n1.pos.x + s * stepX);
+              const curY = Math.round(n1.pos.y + s * stepY);
+              const bwd = vecToDir(-stepX, -stepY);
+              if (bwd) existingRailStubs.add(`${curX},${curY}_${bwd}`);
+            }
+          }
+        }
+      }
+    });
+
+    // Register branch lines in existingRailStubs
+    paths.forEach((path) => {
+      path.forEach((node) => {
+        if (node.attr.isBranch) {
+          if (node.attr.branchOn) {
+            const dx = node.attr.branchOn.x;
+            const dy = node.attr.branchOn.y;
+            const steps = Math.max(Math.abs(dx), Math.abs(dy));
+            if (steps > 0) {
+              const stepX = dx / steps;
+              const stepY = dy / steps;
+              for (let s = 0; s < steps; s++) {
+                const curX = Math.round(node.pos.x + s * stepX);
+                const curY = Math.round(node.pos.y + s * stepY);
+                const fwd = vecToDir(stepX, stepY);
+                if (fwd) existingRailStubs.add(`${curX},${curY}_${fwd}`);
+              }
+              for (let s = 1; s <= steps; s++) {
+                const curX = Math.round(node.pos.x + s * stepX);
+                const curY = Math.round(node.pos.y + s * stepY);
+                const bwd = vecToDir(-stepX, -stepY);
+                if (bwd) existingRailStubs.add(`${curX},${curY}_${bwd}`);
+              }
+            }
+          }
+          if (node.attr.branchOff) {
+            const dx = node.attr.branchOff.x;
+            const dy = node.attr.branchOff.y;
+            const steps = Math.max(Math.abs(dx), Math.abs(dy));
+            if (steps > 0) {
+              const stepX = dx / steps;
+              const stepY = dy / steps;
+              for (let s = 0; s < steps; s++) {
+                const curX = Math.round(node.pos.x + s * stepX);
+                const curY = Math.round(node.pos.y + s * stepY);
+                const fwd = vecToDir(stepX, stepY);
+                if (fwd) existingRailStubs.add(`${curX},${curY}_${fwd}`);
+              }
+              for (let s = 1; s <= steps; s++) {
+                const curX = Math.round(node.pos.x + s * stepX);
+                const curY = Math.round(node.pos.y + s * stepY);
+                const bwd = vecToDir(-stepX, -stepY);
+                if (bwd) existingRailStubs.add(`${curX},${curY}_${bwd}`);
+              }
+            }
+          }
+        }
+      });
+    });
+
+    // Classify direction annotations: if overlaps existing rail/branch -> erase, else -> add half-cell stub
+    const erasedStubs = new Set<string>();
+    const addedStubs: { pos: Vector; dir: Direction }[] = [];
+
+    paths.forEach((path) => {
+      path.forEach((node) => {
+        if (node.attr.directions && node.attr.directions.length > 0) {
+          node.attr.directions.forEach((dir) => {
+            const key = `${node.pos.x},${node.pos.y}_${dir}`;
+            if (existingRailStubs.has(key)) {
+              erasedStubs.add(key);
+            } else {
+              addedStubs.push({ pos: node.pos, dir });
+            }
+          });
+        }
+        if (node.attr.isBranch) {
+          if (node.attr.branchOn && node.attr.branchOnDirections) {
+            const vOn = { x: node.pos.x + node.attr.branchOn.x, y: node.pos.y + node.attr.branchOn.y };
+            node.attr.branchOnDirections.forEach((dir) => {
+              const key = `${vOn.x},${vOn.y}_${dir}`;
+              if (existingRailStubs.has(key)) {
+                erasedStubs.add(key);
+              } else {
+                addedStubs.push({ pos: vOn, dir });
+              }
+            });
+          }
+          if (node.attr.branchOff && node.attr.branchOffDirections) {
+            const vOff = { x: node.pos.x + node.attr.branchOff.x, y: node.pos.y + node.attr.branchOff.y };
+            node.attr.branchOffDirections.forEach((dir) => {
+              const key = `${vOff.x},${vOff.y}_${dir}`;
+              if (existingRailStubs.has(key)) {
+                erasedStubs.add(key);
+              } else {
+                addedStubs.push({ pos: vOff, dir });
+              }
+            });
+          }
+        }
+      });
+    });
+
+    // 3. Build 2D Cell State Map for Tile Rasterization
+    type CellState = {
+      x: number;
+      y: number;
+      solidMask: number;
+      edgeMask: number;
+      offEdgeMask: number;
+      curveSrcs: string[];
+      curveZoneCount: number;
+      isBranch: boolean;
+      isOffTarget: boolean;
+      isOpen: boolean;
+      isEnd: boolean;
+      hasErasedLine: boolean;
+      isError: boolean;
+    };
+
+    const cellMap = new Map<string, CellState>();
+    const getCell = (x: number, y: number): CellState => {
+      const key = `${x},${y}`;
+      let cell = cellMap.get(key);
+      if (!cell) {
+        cell = {
+          x,
+          y,
+          solidMask: 0,
+          edgeMask: 0,
+          offEdgeMask: 0,
+          curveSrcs: [],
+          curveZoneCount: 0,
+          isBranch: false,
+          isOffTarget: false,
+          isOpen: false,
+          isEnd: false,
+          hasErasedLine: false,
+          isError: false,
+        };
+        cellMap.set(key, cell);
+      }
+      return cell;
+    };
+
+    const addStubToCell = (x: number, y: number, dir: Direction) => {
+      const key = `${x},${y}_${dir}`;
+      const cell = getCell(x, y);
+      if (erasedStubs.has(key)) {
+        cell.hasErasedLine = true;
+      } else {
+        cell.solidMask |= DIR_BITS[dir];
+      }
+    };
+
+    // Populate cells from paths
+    paths.forEach((path) => {
+      path.forEach((node, nodeIdx) => {
+        const cell = getCell(node.pos.x, node.pos.y);
+        if (node.attr.isOpen) cell.isOpen = true;
+        if (nodeIdx === 0 || nodeIdx === path.length - 1) cell.isEnd = true;
+        if (node.attr.isBranch) cell.isBranch = true;
+
+        ALL_DIRS.forEach((d) => {
+          if (erasedStubs.has(`${node.pos.x},${node.pos.y}_${d}`)) {
+            cell.hasErasedLine = true;
+          }
+        });
+      });
+
+      for (let i = 0; i < path.length - 1; i++) {
+        const n1 = path[i];
+        const n2 = path[i + 1];
+
+        if (n1.attr.curve) {
+          const cg = getCurveGeometry(n1.pos, n2.pos, n1.attr.curve);
+          if (cg) {
+            if (cg.dir1) addStubToCell(n1.pos.x, n1.pos.y, cg.dir1);
+            if (cg.dir2) addStubToCell(n2.pos.x, n2.pos.y, cg.dir2);
+
+            const curveDef = CURVE_TILES[cg.kind];
+            const cCell = getCell(cg.cx, cg.cy);
+            cCell.curveSrcs.push(curveDef.centerSrc);
+            cCell.curveZoneCount += 1;
+
+            const a1Cell = getCell(cg.cx + curveDef.adj1.dx, cg.cy + curveDef.adj1.dy);
+            a1Cell.curveSrcs.push(curveDef.adj1.src);
+            a1Cell.curveZoneCount += 1;
+
+            const a2Cell = getCell(cg.cx + curveDef.adj2.dx, cg.cy + curveDef.adj2.dy);
+            a2Cell.curveSrcs.push(curveDef.adj2.src);
+            a2Cell.curveZoneCount += 1;
+
+            // 4th cell completing the 2x2 curve square
+            getCell(cg.ctrlX, cg.ctrlY).curveZoneCount += 1;
+          } else {
+            getCell(n1.pos.x, n1.pos.y).isError = true;
+            getCell(n2.pos.x, n2.pos.y).isError = true;
+          }
+        } else {
+          const dx = n2.pos.x - n1.pos.x;
+          const dy = n2.pos.y - n1.pos.y;
+          const absDx = Math.abs(dx);
+          const absDy = Math.abs(dy);
+          const isAxisOrDiag = absDx === 0 || absDy === 0 || absDx === absDy;
+          const steps = Math.max(absDx, absDy);
+
+          if (steps > 0 && isAxisOrDiag) {
+            const stepX = Math.sign(dx);
+            const stepY = Math.sign(dy);
+            const fwdDir = vecToDir(stepX, stepY);
+            const bwdDir = vecToDir(-stepX, -stepY);
+
+            if (fwdDir) addStubToCell(n1.pos.x, n1.pos.y, fwdDir);
+            if (bwdDir) addStubToCell(n2.pos.x, n2.pos.y, bwdDir);
+
+            if (fwdDir && bwdDir) {
+              const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
+              for (let s = 1; s < steps; s++) {
+                const curX = n1.pos.x + s * stepX;
+                const curY = n1.pos.y + s * stepY;
+                getCell(curX, curY).edgeMask |= pairMask;
+              }
+            }
+          } else if (steps > 0) {
+            getCell(n1.pos.x, n1.pos.y).isError = true;
+            getCell(n2.pos.x, n2.pos.y).isError = true;
+          }
+        }
+      }
+
+      // Populate branches
+      path.forEach((node) => {
+        if (node.attr.isBranch) {
+          if (node.attr.branchOn) {
+            const dx = node.attr.branchOn.x;
+            const dy = node.attr.branchOn.y;
+            const steps = Math.max(Math.abs(dx), Math.abs(dy));
+            if (steps > 0) {
+              const stepX = dx / steps;
+              const stepY = dy / steps;
+              const fwdDir = vecToDir(stepX, stepY);
+              const bwdDir = vecToDir(-stepX, -stepY);
+              if (fwdDir) addStubToCell(node.pos.x, node.pos.y, fwdDir);
+
+              const vOnX = node.pos.x + dx;
+              const vOnY = node.pos.y + dy;
+              const vOnCell = getCell(vOnX, vOnY);
+              vOnCell.isEnd = true;
+              if (node.attr.branchOnOpen) vOnCell.isOpen = true;
+              if (bwdDir) addStubToCell(vOnX, vOnY, bwdDir);
+
+              if (fwdDir && bwdDir) {
+                const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
+                for (let s = 1; s < steps; s++) {
+                  const curX = Math.round(node.pos.x + s * stepX);
+                  const curY = Math.round(node.pos.y + s * stepY);
+                  getCell(curX, curY).edgeMask |= pairMask;
+                }
+              }
+            }
+          }
+
+          if (node.attr.branchOff) {
+            const dx = node.attr.branchOff.x;
+            const dy = node.attr.branchOff.y;
+            const steps = Math.max(Math.abs(dx), Math.abs(dy));
+            if (steps > 0) {
+              const stepX = dx / steps;
+              const stepY = dy / steps;
+              const fwdDir = vecToDir(stepX, stepY);
+              const bwdDir = vecToDir(-stepX, -stepY);
+              if (fwdDir) addStubToCell(node.pos.x, node.pos.y, fwdDir);
+
+              if (fwdDir && bwdDir) {
+                const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
+                for (let s = 1; s < steps; s++) {
+                  const curX = Math.round(node.pos.x + s * stepX);
+                  const curY = Math.round(node.pos.y + s * stepY);
+                  getCell(curX, curY).offEdgeMask |= pairMask;
+                }
+              }
+
+              const vOffX = node.pos.x + dx;
+              const vOffY = node.pos.y + dy;
+              const vOffCell = getCell(vOffX, vOffY);
+              vOffCell.isOffTarget = true;
+              vOffCell.isEnd = true;
+              if (node.attr.branchOffOpen) vOffCell.isOpen = true;
+              if (bwdDir) addStubToCell(vOffX, vOffY, bwdDir);
+            }
+          }
+        }
+      });
+    });
+
+    // Add un-overlapped half-cell direction stubs
+    addedStubs.forEach(({ pos, dir }) => {
+      const cell = getCell(pos.x, pos.y);
+      cell.solidMask |= DIR_BITS[dir];
+    });
+
+    // Remove erased direction bits from edgeMask, and fold edgeMask into solidMask when sharing a cell with a node or erased stub
+    cellMap.forEach((cell) => {
+      if (cell.hasErasedLine && cell.edgeMask !== 0) {
+        ALL_DIRS.forEach((d) => {
+          if (erasedStubs.has(`${cell.x},${cell.y}_${d}`)) {
+            cell.edgeMask &= ~DIR_BITS[d];
+          }
+        });
+      }
+      if ((cell.solidMask !== 0 || cell.hasErasedLine) && cell.edgeMask !== 0) {
+        cell.solidMask |= cell.edgeMask;
+        cell.edgeMask = 0;
+      }
+    });
+
+    // 4. Draw Tiles on Canvas
+    const prevSmoothing = ctx.imageSmoothingEnabled;
+    ctx.imageSmoothingEnabled = false;
+
+    const drawTileUrl = (url: string, cellLeft: number, cellTop: number) => {
+      const sprite = getRailSprite(url);
+      if (sprite) {
+        ctx.drawImage(sprite, cellLeft, cellTop, size, size);
+      }
+    };
+
+    const countBits = (mask: number) => {
+      let c = 0;
+      for (const b of BIT_ORDER) {
+        if ((mask & b) !== 0) c++;
+      }
+      return c;
+    };
+
+    cellMap.forEach((cell) => {
+      const cellLeft = offset.x + (cell.x - 0.5) * size;
+      const cellTop = offset.y - (cell.y + 0.5) * size;
+
+      // Skip tiles completely outside viewport
+      if (
+        cellLeft + size < 0 ||
+        cellLeft > canvas.width ||
+        cellTop + size < 0 ||
+        cellTop > canvas.height
+      ) {
+        return;
+      }
+
+      // Evaluate error conditions: curve 2x2 zone intrusion or out-of-table bitmask
+      let cellError = cell.isError;
+
+      if (cell.curveZoneCount > 1) {
+        cellError = true;
+      } else if (
+        cell.curveZoneCount === 1 &&
+        (cell.solidMask !== 0 ||
+          cell.edgeMask !== 0 ||
+          cell.offEdgeMask !== 0 ||
+          cell.hasErasedLine ||
+          cell.isBranch ||
+          cell.isOffTarget)
+      ) {
+        cellError = true;
+      }
+
+      if (cell.edgeMask !== 0 && cell.offEdgeMask !== 0) {
+        cellError = true;
+      }
+      if (cell.offEdgeMask !== 0 && !OFF_EDGE_TILES[cell.offEdgeMask]) {
+        cellError = true;
+      }
+      if (cell.edgeMask !== 0 && !EDGE_TILES[cell.edgeMask]) {
+        cellError = true;
+      }
+
+      const bitCount = countBits(cell.solidMask);
+      let nodeTileUrl: string | undefined;
+
+      if (bitCount > 0) {
+        if (cell.isBranch) {
+          if (BRANCH_MASKS.has(cell.solidMask) && NORMAL_NODE_TILES[cell.solidMask]) {
+            nodeTileUrl = NORMAL_NODE_TILES[cell.solidMask];
+          } else {
+            cellError = true;
+          }
+        } else if (cell.isOffTarget) {
+          if (bitCount === 1) {
+            nodeTileUrl = cell.isOpen
+              ? OPEN_END_TILES[cell.solidMask]
+              : NORMAL_NODE_TILES[cell.solidMask];
+            if (!nodeTileUrl) cellError = true;
+          } else {
+            nodeTileUrl = OFF_NODE_TILES[cell.solidMask];
+            if (!nodeTileUrl) cellError = true;
+          }
+        } else {
+          if (bitCount === 1) {
+            nodeTileUrl = cell.isOpen
+              ? OPEN_END_TILES[cell.solidMask]
+              : NORMAL_NODE_TILES[cell.solidMask];
+            if (!nodeTileUrl) cellError = true;
+          } else if (!BRANCH_MASKS.has(cell.solidMask) && NORMAL_NODE_TILES[cell.solidMask]) {
+            nodeTileUrl = NORMAL_NODE_TILES[cell.solidMask];
+          } else {
+            cellError = true;
+          }
+        }
+      }
+
+      if (cellError) {
+        ctx.fillStyle = '#FF69B4';
+        ctx.fillRect(cellLeft, cellTop, size, size);
+        return;
+      }
+
+      // Layer 1: OFF dashed rail edges
+      if (cell.offEdgeMask !== 0 && OFF_EDGE_TILES[cell.offEdgeMask]) {
+        drawTileUrl(OFF_EDGE_TILES[cell.offEdgeMask], cellLeft, cellTop);
+      }
+
+      // Layer 2: 3-cell curve tiles
+      cell.curveSrcs.forEach((src) => {
+        drawTileUrl(src, cellLeft, cellTop);
+      });
+
+      // Layer 3: Straight Edge tiles (17, 68, 34, 136)
+      if (cell.edgeMask !== 0 && EDGE_TILES[cell.edgeMask]) {
+        drawTileUrl(EDGE_TILES[cell.edgeMask], cellLeft, cellTop);
+      }
+
+      // Layer 4: Node / OffNode / OpenEnd tiles
+      if (nodeTileUrl) {
+        drawTileUrl(nodeTileUrl, cellLeft, cellTop);
+      }
+    });
+
+    ctx.imageSmoothingEnabled = prevSmoothing;
+
+    // 5. Draw Block Arrows (drawn over rail tiles)
+    paths.forEach((path) => {
+      for (let i = 0; i < path.length - 1; i++) {
+        const n1 = path[i];
+        const n2 = path[i + 1];
+        if (!n1.attr.hasBlock) continue;
+
+        const p1 = { x: offset.x + n1.pos.x * size, y: offset.y - n1.pos.y * size };
+        const p2 = { x: offset.x + n2.pos.x * size, y: offset.y - n2.pos.y * size };
+
+        let arrowX: number;
+        let arrowY: number;
+        const angle = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+
+        const cg = n1.attr.curve ? getCurveGeometry(n1.pos, n2.pos, n1.attr.curve) : null;
+        if (cg) {
+          const ctrlPx = offset.x + cg.ctrlX * size;
+          const ctrlPy = offset.y - cg.ctrlY * size;
+          arrowX = 0.25 * p1.x + 0.5 * ctrlPx + 0.25 * p2.x;
+          arrowY = 0.25 * p1.y + 0.5 * ctrlPy + 0.25 * p2.y;
+        } else {
+          arrowX = (p1.x + p2.x) / 2;
+          arrowY = (p1.y + p2.y) / 2;
+        }
+
+        const blockSize = (GRID_SIZE * 11 / 12) * zoom;
+        const radius = 4 * zoom;
+
+        ctx.save();
+        ctx.translate(arrowX, arrowY);
+
+        let blockColor = '#FFCCAA';
+        if (n1.attr.blockPrefix === 'N') {
+          blockColor = '#4ade80';
+        } else if (n1.attr.blockPrefix) {
+          const prefixIndex = usedPrefixes.indexOf(n1.attr.blockPrefix);
+          const totalUsed = usedPrefixes.length;
+
+          if (prefixIndex !== -1) {
+            const shuffledIndex = (prefixIndex * 7) % totalUsed;
+            const hue = 40 + (shuffledIndex * (280 / Math.max(1, totalUsed - 1)));
+            const saturation = 70 + (prefixIndex % 3) * 10;
+            const lightness = 45 + (prefixIndex % 2) * 10;
+            blockColor = `hsl(${hue}, ${saturation}%, ${lightness}%)`;
+          }
+        }
+
+        ctx.fillStyle = blockColor;
+        ctx.beginPath();
+        ctx.roundRect(-blockSize / 2, -blockSize / 2, blockSize, blockSize, radius);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(0,0,0,0.2)';
+        ctx.lineWidth = 1 * zoom;
+        ctx.stroke();
+
+        ctx.save();
+        ctx.rotate(angle);
+        if (n1.attr.hasBlock === 'left') ctx.rotate(Math.PI);
+
+        const arrowLen = blockSize * 0.6;
+        ctx.fillStyle = '#facc15';
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 1.5 * zoom;
+
+        ctx.beginPath();
+        ctx.moveTo(-arrowLen / 2, -arrowLen / 4);
+        ctx.lineTo(arrowLen / 6, -arrowLen / 4);
+        ctx.lineTo(arrowLen / 6, -arrowLen / 2);
+        ctx.lineTo(arrowLen / 2, 0);
+        ctx.lineTo(arrowLen / 6, arrowLen / 2);
+        ctx.lineTo(arrowLen / 6, arrowLen / 4);
+        ctx.lineTo(-arrowLen / 2, arrowLen / 4);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.restore();
+      }
+    });
+
+  }, [paths, origin, zoom, offset, usedPrefixes, mapMode, canvasSize, tilesReady, scaleLevel]);
+
+  // --- Interaction ---
+
+  const handleMouseDown = (e: React.MouseEvent) => {
+    setIsDragging(true);
+    dragStart.current = { x: e.clientX - offset.x, y: e.clientY - offset.y };
+  };
+
+  const handleMouseMove = (e: React.MouseEvent) => {
+    if (!isDragging) return;
+    updateClampedOffset(
+      e.clientX - dragStart.current.x,
+      e.clientY - dragStart.current.y
+    );
+  };
+
+  const handleMouseUp = () => {
+    setIsDragging(false);
+  };
+
+  const handleWheel = (e: React.WheelEvent) => {
+    // Panning with two-finger scroll or mouse wheel
+    updateClampedOffset(
+      offset.x - e.deltaX,
+      offset.y - e.deltaY
+    );
+  };
+
+  const classicBtn =
+    'px-2.5 py-1 text-xs border border-[#767676] rounded-[3px] whitespace-nowrap shrink-0 cursor-pointer transition-colors';
+  const inactiveBtn = `${classicBtn} bg-[#efefef] hover:bg-[#e2e2e2] text-black`;
+  const activeBtn = `${classicBtn} bg-[#d8e6f3] border-[#3b6e9c] text-black font-bold`;
+
+  return (
+    <div className="flex flex-col h-screen bg-white text-black overflow-hidden">
+      {/* Cream Banner Title Header */}
+      <header className="bg-[#fcf4d9] px-6 py-3 shrink-0">
+        <h1 className="text-[28px] leading-tight font-bold text-black [text-shadow:2px_2px_3px_rgba(0,0,0,0.22)]">
+          NVS翻訳ツール
+        </h1>
+      </header>
+
+      {/* Simple Classic Toolbar */}
+      <div className="bg-white border-b border-[#9e9e9e] px-6 py-2.5 flex flex-wrap items-center justify-between gap-4 shrink-0">
+        <div className="flex flex-wrap items-center gap-4 text-xs">
+          <div className="flex items-center gap-1.5">
+            <span className="font-bold">画面サイズ:</span>
+            <button
+              onClick={() => {
+                if (scaleLevel === 2) applyScale(1);
+                else if (scaleLevel === 1) applyScale(0.5);
+              }}
+              disabled={scaleLevel === 0.5}
+              className={
+                scaleLevel === 0.5
+                  ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
+                  : inactiveBtn
+              }
+            >
+              縮小
+            </button>
+            <button
+              onClick={() => {
+                if (scaleLevel === 0.5) applyScale(1);
+                else if (scaleLevel === 1) applyScale(2);
+              }}
+              disabled={scaleLevel === 2}
+              className={
+                scaleLevel === 2
+                  ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
+                  : inactiveBtn
+              }
+            >
+              拡大
+            </button>
+            <span className="text-xs text-[#333333] font-bold">
+              {scaleLevel === 1 ? '通常' : scaleLevel === 2 ? '2倍' : '半分'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <span className="font-bold">向き:</span>
+            <button
+              onClick={() => setMapMode('horizontal')}
+              className={mapMode === 'horizontal' ? activeBtn : inactiveBtn}
+            >
+              →横
+            </button>
+            <button
+              onClick={() => setMapMode('vertical')}
+              className={mapMode === 'vertical' ? activeBtn : inactiveBtn}
+            >
+              ↑縦
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => resetView(1)}
+              className={inactiveBtn}
+              title="表示位置を(1,1)・通常サイズにリセット"
+            >
+              表示リセット
+            </button>
+          </div>
+        </div>
+
+        {warning && (
+          <div className="text-xs font-bold text-red-700 bg-red-50 border border-red-400 px-3 py-1 rounded-[3px]">
+            {warning}
+          </div>
+        )}
+      </div>
+
+      {/* Main Content */}
+      <main className="flex-1 flex flex-col overflow-hidden bg-white">
+        {/* Canvas Panel (Grid kept unchanged) */}
+        <div
+          ref={containerRef}
+          className="bg-white relative overflow-hidden flex-1"
+          onWheel={handleWheel}
+        >
+          <canvas
+            ref={canvasRef}
+            width={canvasSize.width}
+            height={canvasSize.height}
+            className="block cursor-grab active:cursor-grabbing"
+            onMouseDown={handleMouseDown}
+            onMouseMove={handleMouseMove}
+            onMouseUp={handleMouseUp}
+            onMouseLeave={() => {
+              setIsDragging(false);
+            }}
+          />
+        </div>
+
+        {/* Code Editor Panel */}
+        <div className="h-1/3 min-h-[170px] bg-white border-t border-[#9e9e9e] flex flex-col">
+            <div className="px-6 py-2.5 border-b border-[#d4d4d4] flex flex-wrap items-center justify-between gap-2 bg-white">
+              <div className="flex flex-wrap items-baseline gap-3">
+                <h2 className="text-lg font-bold text-black">NVSコード</h2>
+                <span className="text-xs text-[#333333]">
+                  * 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復 / e,w,s,n,ne,nw,se,sw 半マス線・消去
+                </span>
+              </div>
+              <button
+                onClick={() => setCode('')}
+                className={inactiveBtn}
+              >
+                クリア
+              </button>
+            </div>
+            <textarea
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              spellCheck={false}
+              className="flex-1 px-6 py-3 bg-white text-black font-mono text-sm resize-none focus:outline-none leading-relaxed"
+              placeholder="NVSコードを入力してください... (例: /(0,0)(2,0)(2,2)*)"
+            />
+          </div>
+      </main>
+    </div>
+  );
+}
