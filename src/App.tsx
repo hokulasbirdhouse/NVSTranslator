@@ -1,8 +1,3 @@
-/**
- * @license
- * SPDX-License-Identifier: Apache-2.0
- */
-
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Lock, Unlock } from 'lucide-react';
 import {
@@ -391,6 +386,7 @@ export default function App() {
 
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({ width: 1200, height: 600 });
   const [tilesReady, setTilesReady] = useState(false);
+  const [failedTiles, setFailedTiles] = useState<string[]>([]);
 
   const [passphrase, setPassphrase] = useState('');
   const [bugRailUnlocked, setBugRailUnlocked] = useState(false);
@@ -406,7 +402,8 @@ export default function App() {
   const showLockPopover = isLockHovered || isLockFocused;
 
   useEffect(() => {
-    loadAllRailTiles().then(() => {
+    loadAllRailTiles().then((failed) => {
+      setFailedTiles(failed);
       setTilesReady(true);
     });
   }, []);
@@ -1478,7 +1475,7 @@ export default function App() {
             NVS翻訳ツール
           </h1>
           <p className="text-xs text-[#5c5548] leading-snug">
-            v1.0.0/NVSコード→配線図の翻訳ツール。逆翻訳モードも実装予定。
+            NVSコード→配線図の翻訳ツール。逆翻訳モードも実装予定。/v1.0.0
           </p>
         </div>
 
@@ -1624,9 +1621,12 @@ export default function App() {
           )}
         </div>
 
-        {warning && (
-          <div className="text-xs font-bold text-red-700 bg-red-50 border border-red-400 px-3 py-1 rounded-[3px]">
+        {(warning || failedTiles.length > 0) && (
+          <div className="text-xs font-bold text-red-700 bg-red-50 border border-red-400 px-3 py-1 rounded-[3px] max-w-full break-all">
             {warning}
+            {warning && failedTiles.length > 0 ? ' / ' : ''}
+            {failedTiles.length > 0 &&
+              `画像の読み込みに失敗 (${failedTiles.length}件): ${failedTiles.slice(0, 5).join(', ')}${failedTiles.length > 5 ? ' ...' : ''}`}
           </div>
         )}
       </div>
