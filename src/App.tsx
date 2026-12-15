@@ -2283,7 +2283,7 @@ export default function App() {
             NVS翻訳ツール
           </h1>
           <p className="text-xs text-[#5c5548] leading-snug">
-            NVSコード→配線図の翻訳ツール。逆翻訳モードも実装予定。/v1.0.0
+            NVSコード、配線図の相互翻訳ツール。/v1.0.0
           </p>
         </div>
 
@@ -2714,7 +2714,7 @@ export default function App() {
                 <h2 className="text-sm font-bold text-black">NVSコード</h2>
                 <span className="text-xs text-[#333333]">
                   {appMode === 'draw'
-                    ? 'なぞって直線 / レール中央ドラッグで移動 / 端点・矢印タップで反転 / 長押しで曲線・分岐・パーツ'
+                    ? 'パーツ配置はレール長押しから、分岐レールはレールをY字に配置、長押しで切り替え'
                     : bugRailEnabled
                     ? '* 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復 / e,w,s,n,ne,nw,se,sw 半マス線・消去'
                     : '* 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復'}
