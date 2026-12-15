@@ -381,6 +381,7 @@ export default function App() {
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const dragStart = useRef({ x: 0, y: 0 });
+  const activePointerIdRef = useRef<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -428,15 +429,15 @@ export default function App() {
     const gridMinY = (mapBounds.minY - 0.5) * size;
     const gridMaxY = (mapBounds.maxY + 0.5) * size;
 
-    // Stricter margin: we require most of the grid to be on screen.
-    const margin = 200;
+    // Keep only a compact outer margin so panning cannot leave the grid far off-screen
+    const outerPad = 20;
 
-    let minXLimit = -gridMaxX + margin;
-    let maxXLimit = width - gridMinX - margin;
-    let minYLimit = margin + gridMinY;
-    let maxYLimit = height + gridMaxY - margin;
+    let minXLimit = width - outerPad - gridMaxX;
+    let maxXLimit = outerPad - gridMinX;
+    let minYLimit = height - outerPad + gridMinY;
+    let maxYLimit = outerPad + gridMaxY;
 
-    // Support centering if the range is inverted (stricter)
+    // Center along an axis if the entire grid fits inside the viewport
     if (minXLimit > maxXLimit) {
       const mid = (minXLimit + maxXLimit) / 2;
       minXLimit = maxXLimit = mid;
@@ -446,9 +447,9 @@ export default function App() {
       minYLimit = maxYLimit = mid;
     }
 
-    setOffset({ 
-      x: Math.max(minXLimit, Math.min(maxXLimit, newX)), 
-      y: Math.max(minYLimit, Math.min(maxYLimit, newY)) 
+    setOffset({
+      x: Math.max(minXLimit, Math.min(maxXLimit, newX)),
+      y: Math.max(minYLimit, Math.min(maxYLimit, newY)),
     });
   };
 
@@ -1436,20 +1437,29 @@ export default function App() {
 
   // --- Interaction ---
 
-  const handleMouseDown = (e: React.MouseEvent) => {
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (activePointerIdRef.current !== null) return;
+    activePointerIdRef.current = e.pointerId;
+    e.currentTarget.setPointerCapture(e.pointerId);
     setIsDragging(true);
     dragStart.current = { x: e.clientX - offset.x, y: e.clientY - offset.y };
   };
 
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (!isDragging) return;
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isDragging || activePointerIdRef.current !== e.pointerId) return;
     updateClampedOffset(
       e.clientX - dragStart.current.x,
       e.clientY - dragStart.current.y
     );
   };
 
-  const handleMouseUp = () => {
+  const handlePointerEnd = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (activePointerIdRef.current !== e.pointerId) return;
+    activePointerIdRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
     setIsDragging(false);
   };
 
@@ -1467,7 +1477,7 @@ export default function App() {
   const activeBtn = `${classicBtn} bg-[#d8e6f3] border-[#3b6e9c] text-black font-bold`;
 
   return (
-    <div className="flex flex-col h-screen bg-white text-black overflow-hidden">
+    <div className="flex flex-col h-[100dvh] bg-white text-black overflow-hidden">
       {/* Cream Banner Title Header */}
       <header className="bg-[#fcf4d9] px-6 py-3 shrink-0 flex items-center justify-between gap-4">
         <div className="flex items-baseline gap-4 min-w-0 flex-wrap">
@@ -1636,20 +1646,18 @@ export default function App() {
         {/* Canvas Panel (Grid kept unchanged) */}
         <div
           ref={containerRef}
-          className="bg-white relative overflow-hidden flex-1"
+          className="bg-white relative overflow-hidden flex-1 touch-none"
           onWheel={handleWheel}
         >
           <canvas
             ref={canvasRef}
             width={canvasSize.width}
             height={canvasSize.height}
-            className="block cursor-grab active:cursor-grabbing"
-            onMouseDown={handleMouseDown}
-            onMouseMove={handleMouseMove}
-            onMouseUp={handleMouseUp}
-            onMouseLeave={() => {
-              setIsDragging(false);
-            }}
+            className="block touch-none cursor-grab active:cursor-grabbing"
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerEnd}
+            onPointerCancel={handlePointerEnd}
           />
         </div>
 
