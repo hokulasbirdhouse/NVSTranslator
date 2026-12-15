@@ -14,6 +14,7 @@ import {
 } from './railTiles';
 import { BRANCH_MENU_ICONS, CURVE_MENU_ICONS, STRAIGHT_MENU_ICONS } from './menuIcons';
 import {
+  BRANCH_EXTRA_ZONE_BY_MASK,
   DrawGraph,
   DrawSegment,
   EMPTY_GRAPH,
@@ -636,15 +637,26 @@ export default function App() {
         }))
       );
 
-      // 2. Find global bounds of absolute coordinates
+      // 2. Find global bounds of absolute coordinates (including branch destinations)
       let minX = Infinity, maxX = -Infinity;
       let minY = Infinity, maxY = -Infinity;
+      const expandBounds = (x: number, y: number) => {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      };
       absolutePaths.forEach(path => {
         path.forEach(node => {
-          if (node.pos.x < minX) minX = node.pos.x;
-          if (node.pos.x > maxX) maxX = node.pos.x;
-          if (node.pos.y < minY) minY = node.pos.y;
-          if (node.pos.y > maxY) maxY = node.pos.y;
+          expandBounds(node.pos.x, node.pos.y);
+          if (node.attr.isBranch) {
+            if (node.attr.branchOn) {
+              expandBounds(node.pos.x + node.attr.branchOn.x, node.pos.y + node.attr.branchOn.y);
+            }
+            if (node.attr.branchOff) {
+              expandBounds(node.pos.x + node.attr.branchOff.x, node.pos.y + node.attr.branchOff.y);
+            }
+          }
         });
       });
 
@@ -941,6 +953,7 @@ export default function App() {
       offEdgeMask: number;
       curveSrcs: string[];
       curveZoneCount: number;
+      branchZoneCount: number;
       isBranch: boolean;
       isOffTarget: boolean;
       isOpen: boolean;
@@ -962,6 +975,7 @@ export default function App() {
           offEdgeMask: 0,
           curveSrcs: [],
           curveZoneCount: 0,
+          branchZoneCount: 0,
           isBranch: false,
           isOffTarget: false,
           isOpen: false,
@@ -985,6 +999,7 @@ export default function App() {
     };
 
     // Populate cells from paths
+    const segmentEndpoints: Array<[Vector, Vector]> = [];
     paths.forEach((path) => {
       path.forEach((node, nodeIdx) => {
         const cell = getCell(node.pos.x, node.pos.y);
@@ -1002,6 +1017,7 @@ export default function App() {
       for (let i = 0; i < path.length - 1; i++) {
         const n1 = path[i];
         const n2 = path[i + 1];
+        segmentEndpoints.push([n1.pos, n2.pos]);
 
         if (n1.attr.curve) {
           const cg = getCurveGeometry(n1.pos, n2.pos, n1.attr.curve);
@@ -1092,6 +1108,7 @@ export default function App() {
 
                 const vOnX = node.pos.x + dx;
                 const vOnY = node.pos.y + dy;
+                segmentEndpoints.push([node.pos, { x: vOnX, y: vOnY }]);
                 const vOnCell = getCell(vOnX, vOnY);
                 vOnCell.isEnd = true;
                 if (node.attr.branchOnOpen) vOnCell.isOpen = true;
@@ -1143,6 +1160,7 @@ export default function App() {
 
                 const vOffX = node.pos.x + dx;
                 const vOffY = node.pos.y + dy;
+                segmentEndpoints.push([node.pos, { x: vOffX, y: vOffY }]);
                 const vOffCell = getCell(vOffX, vOffY);
                 vOffCell.isOffTarget = true;
                 vOffCell.isEnd = true;
@@ -1164,7 +1182,35 @@ export default function App() {
       cell.solidMask |= DIR_BITS[dir];
     });
 
-    // Remove erased direction bits from edgeMask, and fold edgeMask into solidMask when sharing a cell with a node or erased stub
+    // Remove erased direction bits from edgeMask, and check non-bug-rail constraints before folding
+    if (!bugRailEnabled) {
+      segmentEndpoints.forEach(([p1, p2]) => {
+        const c1 = cellMap.get(`${p1.x},${p1.y}`);
+        const c2 = cellMap.get(`${p2.x},${p2.y}`);
+        if (c1?.isBranch && c2?.isBranch) {
+          c1.isError = true;
+          c2.isError = true;
+        }
+      });
+
+      const branchCellsSnapshot = Array.from(cellMap.values()).filter(
+        (c) => c.isBranch && BRANCH_MASKS.has(c.solidMask)
+      );
+      branchCellsSnapshot.forEach((bc) => {
+        const offsets = BRANCH_EXTRA_ZONE_BY_MASK[bc.solidMask];
+        if (!offsets) return;
+        offsets.forEach((off) => {
+          getCell(bc.x + off.x, bc.y + off.y).branchZoneCount += 1;
+        });
+      });
+
+      cellMap.forEach((cell) => {
+        if (cell.solidMask !== 0 && (cell.edgeMask !== 0 || cell.offEdgeMask !== 0)) {
+          cell.isError = true;
+        }
+      });
+    }
+
     cellMap.forEach((cell) => {
       if (cell.hasErasedLine && cell.edgeMask !== 0) {
         ALL_DIRS.forEach((d) => {
@@ -1355,6 +1401,21 @@ export default function App() {
             cell.hasErasedLine ||
             cell.isBranch ||
             cell.isOffTarget)
+        ) {
+          cellError = true;
+        }
+
+        if (cell.branchZoneCount > 1) {
+          cellError = true;
+        } else if (
+          cell.branchZoneCount === 1 &&
+          (cell.solidMask !== 0 ||
+            cell.edgeMask !== 0 ||
+            cell.offEdgeMask !== 0 ||
+            cell.hasErasedLine ||
+            cell.isBranch ||
+            cell.isOffTarget ||
+            cell.curveZoneCount > 0)
         ) {
           cellError = true;
         }
@@ -1721,12 +1782,27 @@ export default function App() {
   const handleSelectMenuBranch = (onDir: Direction) => {
     if (!longPressMenu || longPressMenu.target.type !== 'branch') return;
     if (performance.now() - longPressMenu.openedAt < 240) return;
-    const { nodeKey } = longPressMenu.target;
+    const { nodeKey, pos } = longPressMenu.target;
+    const incidentIds = new Set<string>(
+      drawGraph.segments
+        .filter(
+          (s) =>
+            (s.p1.x === pos.x && s.p1.y === pos.y) ||
+            (s.p2.x === pos.x && s.p2.y === pos.y)
+        )
+        .map((s) => s.id)
+    );
     const candidate = sanitizeGraph({
       ...drawGraph,
       branches: { ...drawGraph.branches, [nodeKey]: onDir },
     });
-    if (validateGraph(candidate, mapBounds)) {
+    if (
+      validateGraph(candidate, mapBounds, {
+        bugRailEnabled,
+        boundsCheckSegIds: incidentIds,
+        focusSegIds: incidentIds,
+      })
+    ) {
       applyNewGraph(candidate, drawGraph);
     }
     setLongPressMenu(null);
@@ -1746,7 +1822,13 @@ export default function App() {
             : canonicalSegment(s.p1, s.p2, curve, s.block);
         }),
       });
-      if (validateGraph(candidate, mapBounds)) {
+      if (
+        validateGraph(candidate, mapBounds, {
+          bugRailEnabled,
+          boundsCheckSegIds: new Set([target.segId]),
+          focusSegIds: new Set([target.segId]),
+        })
+      ) {
         applyNewGraph(candidate, drawGraph);
       }
     } else if (target.type === 'corner-curve' && curve !== 'straight') {
@@ -1758,7 +1840,13 @@ export default function App() {
           newSeg,
         ],
       });
-      if (validateGraph(candidate, mapBounds)) {
+      if (
+        validateGraph(candidate, mapBounds, {
+          bugRailEnabled,
+          boundsCheckSegIds: new Set([newSeg.id]),
+          focusSegIds: new Set([newSeg.id]),
+        })
+      ) {
         applyNewGraph(candidate, drawGraph);
       }
     }
@@ -1769,7 +1857,13 @@ export default function App() {
     if (!longPressMenu || longPressMenu.target.type !== 'segment-menu') return;
     if (performance.now() - longPressMenu.openedAt < 240) return;
     const next = setSegmentBlockPrefix(drawGraph, longPressMenu.target.segId, prefix);
-    if (validateGraph(next, mapBounds)) {
+    if (
+      validateGraph(next, mapBounds, {
+        bugRailEnabled,
+        boundsCheckSegIds: new Set([longPressMenu.target.segId]),
+        focusSegIds: new Set([longPressMenu.target.segId]),
+      })
+    ) {
       applyNewGraph(next, drawGraph);
     }
     setLongPressMenu(null);
@@ -1901,7 +1995,8 @@ export default function App() {
         session.currentGraph,
         session.startGrid.x,
         session.startGrid.y,
-        mapBounds
+        mapBounds,
+        { bugRailEnabled }
       );
       if (target) {
         session.longPressTriggered = true;
@@ -2011,7 +2106,11 @@ export default function App() {
           segments: [...ws.baseGraph.segments, movedSeg],
           openNodes: nextOpen,
         });
-        isValid = validateGraph(candidate, mapBounds);
+        isValid = validateGraph(candidate, mapBounds, {
+          bugRailEnabled,
+          boundsCheckSegIds: new Set([movedSeg.id]),
+          focusSegIds: new Set([movedSeg.id]),
+        });
       }
 
       ws.dx = dx;
@@ -2094,7 +2193,11 @@ export default function App() {
               segments: [...baseGraph.segments, movedSeg],
               openNodes: nextOpen,
             });
-            valid = validateGraph(cand, mapBounds);
+            valid = validateGraph(cand, mapBounds, {
+              bugRailEnabled,
+              boundsCheckSegIds: new Set([movedSeg.id]),
+              focusSegIds: new Set([movedSeg.id]),
+            });
             warpSessionRef.current.candidate = valid ? cand : null;
           }
           warpSessionRef.current.dx = dx;
@@ -2155,7 +2258,9 @@ export default function App() {
         break;
       }
 
-      const res = tryAddSegment(session.currentGraph, session.anchor, nextPos, mapBounds);
+      const res = tryAddSegment(session.currentGraph, session.anchor, nextPos, mapBounds, {
+        bugRailEnabled,
+      });
       if (res.added) {
         const addedSeg = canonicalSegment(session.anchor, nextPos);
         session.backStack.push({ anchor: { ...session.anchor }, addedSegId: addedSeg.id });
@@ -2255,7 +2360,9 @@ export default function App() {
     if (drawTool !== 'draw') return;
     const coords = clientToGrid(e.clientX, e.clientY);
     if (!coords) return;
-    const target = findLongPressTarget(drawGraph, coords.gx, coords.gy, mapBounds);
+    const target = findLongPressTarget(drawGraph, coords.gx, coords.gy, mapBounds, {
+      bugRailEnabled,
+    });
     if (target) {
       openMenuForTarget(target, { x: coords.localX, y: coords.localY });
     }
@@ -2283,7 +2390,7 @@ export default function App() {
             NVS翻訳ツール
           </h1>
           <p className="text-xs text-[#5c5548] leading-snug">
-            NVSコード、配線図の相互翻訳ツール。/v1.0.0
+            NVSコード、配線図の相互翻訳ツール。/v1.0.1
           </p>
         </div>
 

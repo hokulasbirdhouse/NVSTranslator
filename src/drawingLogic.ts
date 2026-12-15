@@ -112,6 +112,20 @@ const BRANCH_STRAIGHT_DIR: Record<number, Direction> = {
   164: 'e',
 };
 
+const BRANCH_41_EXTRA_ZONE: Vector[] = [
+  { x: 0, y: -1 },
+  { x: 0, y: -2 },
+  { x: -1, y: -2 },
+  { x: 1, y: -2 },
+];
+
+export const BRANCH_EXTRA_ZONE_BY_MASK: Record<number, Vector[]> = {
+  41: BRANCH_41_EXTRA_ZONE,
+  74: BRANCH_41_EXTRA_ZONE.map(({ x, y }) => ({ x: -y, y: x })),
+  146: BRANCH_41_EXTRA_ZONE.map(({ x, y }) => ({ x: -x, y: -y })),
+  164: BRANCH_41_EXTRA_ZONE.map(({ x, y }) => ({ x: y, y: -x })),
+};
+
 export function getBlockColor(blockPrefix: string | undefined, usedPrefixes: string[]): string {
   if (blockPrefix === 'N') {
     return '#4ade80';
@@ -377,35 +391,66 @@ export function sanitizeGraph(graph: DrawGraph): DrawGraph {
   };
 }
 
-export function validateGraph(graph: DrawGraph, bounds: MapBounds): boolean {
+export interface ValidateOptions {
+  bugRailEnabled?: boolean;
+  boundsCheckSegIds?: Set<string>;
+  focusSegIds?: Set<string>;
+}
+
+export function validateGraph(
+  graph: DrawGraph,
+  bounds: MapBounds,
+  options: ValidateOptions = {}
+): boolean {
+  const { bugRailEnabled = false, boundsCheckSegIds, focusSegIds } = options;
+  const hasFocus = Boolean(focusSegIds && focusSegIds.size > 0);
   const masks = computeNodeMasks(graph.segments);
   const occupiedNodeKeys = new Set<string>();
+  const focusNodeKeys = new Set<string>();
+
+  if (hasFocus && focusSegIds) {
+    for (const seg of graph.segments) {
+      if (focusSegIds.has(seg.id)) {
+        focusNodeKeys.add(posKey(seg.p1.x, seg.p1.y));
+        focusNodeKeys.add(posKey(seg.p2.x, seg.p2.y));
+      }
+    }
+  }
 
   for (const seg of graph.segments) {
-    if (
-      seg.p1.x < bounds.minX ||
-      seg.p1.x > bounds.maxX ||
-      seg.p1.y < bounds.minY ||
-      seg.p1.y > bounds.maxY ||
-      seg.p2.x < bounds.minX ||
-      seg.p2.x > bounds.maxX ||
-      seg.p2.y < bounds.minY ||
-      seg.p2.y > bounds.maxY
-    ) {
-      return false;
+    if (!boundsCheckSegIds || boundsCheckSegIds.has(seg.id)) {
+      if (
+        seg.p1.x < bounds.minX ||
+        seg.p1.x > bounds.maxX ||
+        seg.p1.y < bounds.minY ||
+        seg.p1.y > bounds.maxY ||
+        seg.p2.x < bounds.minX ||
+        seg.p2.x > bounds.maxX ||
+        seg.p2.y < bounds.minY ||
+        seg.p2.y > bounds.maxY
+      ) {
+        return false;
+      }
     }
 
-    const dx = Math.abs(seg.p2.x - seg.p1.x);
-    const dy = Math.abs(seg.p2.y - seg.p1.y);
-    if (dx === 0 && dy === 0) return false;
-    if ((dx !== 0 && dx !== 2) || (dy !== 0 && dy !== 2)) return false;
-    if (seg.curve && (dx !== 2 || dy !== 2)) return false;
+    if (!hasFocus || focusSegIds!.has(seg.id)) {
+      const dx = Math.abs(seg.p2.x - seg.p1.x);
+      const dy = Math.abs(seg.p2.y - seg.p1.y);
+      if (dx === 0 && dy === 0) return false;
+      if ((dx !== 0 && dx !== 2) || (dy !== 0 && dy !== 2)) return false;
+      if (seg.curve && (dx !== 2 || dy !== 2)) return false;
+    }
 
     occupiedNodeKeys.add(posKey(seg.p1.x, seg.p1.y));
     occupiedNodeKeys.add(posKey(seg.p2.x, seg.p2.y));
   }
 
-  for (const [, mask] of masks) {
+  if (bugRailEnabled) {
+    return true;
+  }
+
+  for (const [key, mask] of masks) {
+    if (hasFocus && !focusNodeKeys.has(key)) continue;
     const bc = countBits(mask);
     if (bc === 0) continue;
     if (bc === 3) {
@@ -415,10 +460,52 @@ export function validateGraph(graph: DrawGraph, bounds: MapBounds): boolean {
     }
   }
 
-  const curveZoneCells = new Set<string>();
-  const midpointTypes = new Map<string, 'solid' | 'off'>();
-  const slashCorners = new Set<string>();
-  const backslashCorners = new Set<string>();
+  const focusCurveZoneCells = new Set<string>();
+  const otherCurveZoneCells = new Set<string>();
+  const focusBranchZoneCells = new Set<string>();
+  const otherBranchZoneCells = new Set<string>();
+  const focusMidpoints = new Set<string>();
+  const otherMidpoints = new Set<string>();
+  const focusSlashCorners = new Set<string>();
+  const otherSlashCorners = new Set<string>();
+  const focusBackslashCorners = new Set<string>();
+  const otherBackslashCorners = new Set<string>();
+
+  if (hasFocus) {
+    for (const key of Object.keys(graph.branches)) {
+      if (focusNodeKeys.has(key)) continue;
+      const mask = masks.get(key) || 0;
+      const offsets = BRANCH_EXTRA_ZONE_BY_MASK[mask];
+      if (!offsets) continue;
+      const bPos = parsePosKey(key);
+      for (const off of offsets) {
+        otherBranchZoneCells.add(posKey(bPos.x + off.x, bPos.y + off.y));
+      }
+    }
+
+    for (const nk of focusNodeKeys) {
+      if (otherBranchZoneCells.has(nk)) return false;
+    }
+  }
+
+  for (const key of Object.keys(graph.branches)) {
+    if (hasFocus && !focusNodeKeys.has(key)) continue;
+    const mask = masks.get(key) || 0;
+    const offsets = BRANCH_EXTRA_ZONE_BY_MASK[mask];
+    if (!offsets) continue;
+    const bPos = parsePosKey(key);
+    for (const off of offsets) {
+      const zk = posKey(bPos.x + off.x, bPos.y + off.y);
+      if (
+        focusBranchZoneCells.has(zk) ||
+        otherBranchZoneCells.has(zk) ||
+        occupiedNodeKeys.has(zk)
+      ) {
+        return false;
+      }
+      focusBranchZoneCells.add(zk);
+    }
+  }
 
   const getBranchLegRole = (seg: DrawSegment): 'solid' | 'off' | 'conflict' => {
     let hasOn = false;
@@ -450,28 +537,58 @@ export function validateGraph(graph: DrawGraph, bounds: MapBounds): boolean {
   };
 
   for (const seg of graph.segments) {
+    const k1 = posKey(seg.p1.x, seg.p1.y);
+    const k2 = posKey(seg.p2.x, seg.p2.y);
+    const isFocusedSeg = !hasFocus || focusSegIds!.has(seg.id);
+    const segTouchesFocusNode =
+      isFocusedSeg || focusNodeKeys.has(k1) || focusNodeKeys.has(k2);
+
+    if (segTouchesFocusNode && graph.branches[k1] && graph.branches[k2]) {
+      return false;
+    }
+
     if (seg.curve) {
       const cg = getCurveGeometry(seg.p1, seg.p2, seg.curve);
-      if (!cg) return false;
+      if (!cg) {
+        if (isFocusedSeg) return false;
+        continue;
+      }
       const zone = [
         posKey(cg.cx, cg.cy),
         posKey(cg.adj1.x, cg.adj1.y),
         posKey(cg.adj2.x, cg.adj2.y),
         posKey(cg.ctrlX, cg.ctrlY),
       ];
-      for (const zk of zone) {
-        if (curveZoneCells.has(zk) || occupiedNodeKeys.has(zk)) return false;
-        curveZoneCells.add(zk);
+      if (isFocusedSeg) {
+        for (const zk of zone) {
+          if (
+            focusCurveZoneCells.has(zk) ||
+            occupiedNodeKeys.has(zk) ||
+            focusBranchZoneCells.has(zk) ||
+            otherBranchZoneCells.has(zk)
+          ) {
+            return false;
+          }
+          focusCurveZoneCells.add(zk);
+        }
+      } else {
+        for (const zk of zone) {
+          otherCurveZoneCells.add(zk);
+        }
       }
     } else {
       const role = getBranchLegRole(seg);
-      if (role === 'conflict') return false;
+      if (role === 'conflict' && segTouchesFocusNode) return false;
 
       const mx = (seg.p1.x + seg.p2.x) / 2;
       const my = (seg.p1.y + seg.p2.y) / 2;
       const mk = posKey(mx, my);
-      if (midpointTypes.has(mk)) return false;
-      midpointTypes.set(mk, role);
+      if (isFocusedSeg) {
+        if (focusMidpoints.has(mk)) return false;
+        focusMidpoints.add(mk);
+      } else {
+        otherMidpoints.add(mk);
+      }
 
       const dx = seg.p2.x - seg.p1.x;
       const dy = seg.p2.y - seg.p1.y;
@@ -479,22 +596,75 @@ export function validateGraph(graph: DrawGraph, bounds: MapBounds): boolean {
         const minX = Math.min(seg.p1.x, seg.p2.x);
         const minY = Math.min(seg.p1.y, seg.p2.y);
         if (dx * dy > 0) {
-          slashCorners.add(posKey(minX, minY));
-          slashCorners.add(posKey(minX + 1, minY + 1));
+          const c1 = posKey(minX, minY);
+          const c2 = posKey(minX + 1, minY + 1);
+          if (isFocusedSeg) {
+            focusSlashCorners.add(c1);
+            focusSlashCorners.add(c2);
+          } else {
+            otherSlashCorners.add(c1);
+            otherSlashCorners.add(c2);
+          }
         } else {
-          backslashCorners.add(posKey(minX, minY + 1));
-          backslashCorners.add(posKey(minX + 1, minY));
+          const c1 = posKey(minX, minY + 1);
+          const c2 = posKey(minX + 1, minY);
+          if (isFocusedSeg) {
+            focusBackslashCorners.add(c1);
+            focusBackslashCorners.add(c2);
+          } else {
+            otherBackslashCorners.add(c1);
+            otherBackslashCorners.add(c2);
+          }
         }
       }
     }
   }
 
-  for (const mk of midpointTypes.keys()) {
-    if (curveZoneCells.has(mk) || occupiedNodeKeys.has(mk)) return false;
+  for (const zk of focusCurveZoneCells) {
+    if (otherCurveZoneCells.has(zk)) return false;
+  }
+  if (hasFocus) {
+    for (const nk of focusNodeKeys) {
+      if (otherCurveZoneCells.has(nk)) return false;
+    }
+    for (const bzk of focusBranchZoneCells) {
+      if (otherCurveZoneCells.has(bzk)) return false;
+    }
   }
 
-  for (const ck of slashCorners) {
-    if (backslashCorners.has(ck)) return false;
+  for (const mk of focusMidpoints) {
+    if (
+      otherMidpoints.has(mk) ||
+      focusCurveZoneCells.has(mk) ||
+      otherCurveZoneCells.has(mk) ||
+      occupiedNodeKeys.has(mk) ||
+      focusBranchZoneCells.has(mk) ||
+      otherBranchZoneCells.has(mk)
+    ) {
+      return false;
+    }
+  }
+  if (hasFocus) {
+    for (const mk of otherMidpoints) {
+      if (
+        focusCurveZoneCells.has(mk) ||
+        focusNodeKeys.has(mk) ||
+        focusBranchZoneCells.has(mk)
+      ) {
+        return false;
+      }
+    }
+  }
+
+  for (const ck of focusSlashCorners) {
+    if (focusBackslashCorners.has(ck) || otherBackslashCorners.has(ck)) {
+      return false;
+    }
+  }
+  for (const ck of focusBackslashCorners) {
+    if (otherSlashCorners.has(ck)) {
+      return false;
+    }
   }
 
   return true;
@@ -945,7 +1115,8 @@ export function tryAddSegment(
   graph: DrawGraph,
   a: Vector,
   b: Vector,
-  bounds: MapBounds
+  bounds: MapBounds,
+  options: { bugRailEnabled?: boolean } = {}
 ): { next: DrawGraph; added: boolean; alreadyExists: boolean } {
   const seg = canonicalSegment(a, b);
   if (graph.segments.some((s) => s.id === seg.id)) {
@@ -955,7 +1126,13 @@ export function tryAddSegment(
     ...graph,
     segments: [...graph.segments, seg],
   });
-  if (!validateGraph(candidate, bounds)) {
+  if (
+    !validateGraph(candidate, bounds, {
+      bugRailEnabled: options.bugRailEnabled,
+      boundsCheckSegIds: new Set([seg.id]),
+      focusSegIds: new Set([seg.id]),
+    })
+  ) {
     return { next: graph, added: false, alreadyExists: false };
   }
   return { next: candidate, added: true, alreadyExists: false };
@@ -1025,8 +1202,10 @@ export function findLongPressTarget(
   graph: DrawGraph,
   gx: number,
   gy: number,
-  bounds: MapBounds
+  bounds: MapBounds,
+  options: { bugRailEnabled?: boolean } = {}
 ): LongPressMenuTarget | null {
+  const { bugRailEnabled = false } = options;
   const masks = computeNodeMasks(graph.segments);
 
   // 1. Check Branch Nodes (radius 0.85 covers the full switch icon)
@@ -1047,12 +1226,26 @@ export function findLongPressTarget(
     const mask = masks.get(key) || 0;
     const allOpts = BRANCH_OPTIONS_BY_MASK[mask];
     if (!allOpts) return null;
+    const bPos = parsePosKey(key);
+    const incidentIds = new Set(
+      graph.segments
+        .filter(
+          (s) =>
+            (s.p1.x === bPos.x && s.p1.y === bPos.y) ||
+            (s.p2.x === bPos.x && s.p2.y === bPos.y)
+        )
+        .map((s) => s.id)
+    );
     const validOpts = allOpts.filter((opt) => {
       const candidate = sanitizeGraph({
         ...graph,
         branches: { ...graph.branches, [key]: opt.onDir },
       });
-      return validateGraph(candidate, bounds);
+      return validateGraph(candidate, bounds, {
+        bugRailEnabled,
+        boundsCheckSegIds: incidentIds,
+        focusSegIds: incidentIds,
+      });
     });
     if (validOpts.length === 0) return null;
     return {
@@ -1103,7 +1296,11 @@ export function findLongPressTarget(
           newSeg,
         ],
       });
-      return validateGraph(candidate, bounds);
+      return validateGraph(candidate, bounds, {
+        bugRailEnabled,
+        boundsCheckSegIds: new Set([newSeg.id]),
+        focusSegIds: new Set([newSeg.id]),
+      });
     });
 
     if (validOpts.length > 0) {
@@ -1146,13 +1343,18 @@ export function findLongPressTarget(
       straightMask =
         (hitSeg.p2.x - hitSeg.p1.x) * (hitSeg.p2.y - hitSeg.p1.y) > 0 ? 34 : 136;
       const allOpts = getCurveOptionsForSegment(hitSeg.p1, hitSeg.p2);
+      const segScope = new Set([hitSeg.id]);
       curveOptions = allOpts.filter((opt) => {
         const nextSeg = canonicalSegment(hitSeg.p1, hitSeg.p2, opt.curve, hitSeg.block);
         const candidate = sanitizeGraph({
           ...graph,
           segments: graph.segments.map((s) => (s.id === hitSeg.id ? nextSeg : s)),
         });
-        return validateGraph(candidate, bounds);
+        return validateGraph(candidate, bounds, {
+          bugRailEnabled,
+          boundsCheckSegIds: segScope,
+          focusSegIds: segScope,
+        });
       });
 
       const straightSeg = canonicalSegment(hitSeg.p1, hitSeg.p2, undefined, hitSeg.block);
@@ -1163,7 +1365,12 @@ export function findLongPressTarget(
             ...graph,
             segments: graph.segments.map((s) => (s.id === hitSeg.id ? straightSeg : s)),
           }),
-          bounds
+          bounds,
+          {
+            bugRailEnabled,
+            boundsCheckSegIds: segScope,
+            focusSegIds: segScope,
+          }
         );
 
       if (hitSeg.curve) {
