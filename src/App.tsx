@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { Lock, Unlock } from 'lucide-react';
 import {
   BRANCH_MASKS,
   CURVE_TILES,
@@ -315,6 +316,15 @@ export default function App() {
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({ width: 1200, height: 600 });
   const [tilesReady, setTilesReady] = useState(false);
 
+  const [passphrase, setPassphrase] = useState('');
+  const [bugRailUnlocked, setBugRailUnlocked] = useState(false);
+  const [bugRailEnabled, setBugRailEnabled] = useState(false);
+  const [isLockHovered, setIsLockHovered] = useState(false);
+  const [isLockFocused, setIsLockFocused] = useState(false);
+
+  const isPassphraseValid = passphrase.trim() === '宝のチーズ';
+  const showLockPopover = isLockHovered || isLockFocused;
+
   useEffect(() => {
     loadAllRailTiles().then(() => {
       setTilesReady(true);
@@ -575,7 +585,7 @@ export default function App() {
     ctx.clip();
     
     const thickWidth = size / 10;
-    const normalWidth = scaleLevel === 0.5 ? 0.75 : 1.5;
+    const hideThinGrid = scaleLevel === 0.5;
     
     // Draw vertical lines
     for (let x = mapBounds.minX; x <= mapBounds.maxX + 1; x++) {
@@ -585,9 +595,10 @@ export default function App() {
       let isThick = false;
       if (mapMode === 'horizontal' && (x - 1) % 24 === 0) isThick = true;
       if (mapMode === 'vertical' && x === 25) isThick = true;
+      if (hideThinGrid && !isThick) continue;
 
       ctx.strokeStyle = isThick ? '#94a3b8' : '#475569';
-      ctx.lineWidth = isThick ? thickWidth : normalWidth;
+      ctx.lineWidth = isThick ? thickWidth : 1.5;
       
       ctx.beginPath();
       ctx.moveTo(canvasX, gridAreaY);
@@ -603,9 +614,10 @@ export default function App() {
       let isThick = false;
       if (mapMode === 'vertical' && (y - 1) % 14 === 0) isThick = true;
       if (mapMode === 'horizontal' && y === 15) isThick = true;
+      if (hideThinGrid && !isThick) continue;
 
       ctx.strokeStyle = isThick ? '#94a3b8' : '#475569';
-      ctx.lineWidth = isThick ? thickWidth : normalWidth;
+      ctx.lineWidth = isThick ? thickWidth : 1.5;
       
       ctx.beginPath();
       ctx.moveTo(gridAreaX, canvasY);
@@ -706,48 +718,50 @@ export default function App() {
       });
     });
 
-    // Classify direction annotations: if overlaps existing rail/branch -> erase, else -> add half-cell stub
+    // Classify direction annotations (Bug Rail mode only): if overlaps existing rail/branch -> erase, else -> add half-cell stub
     const erasedStubs = new Set<string>();
     const addedStubs: { pos: Vector; dir: Direction }[] = [];
 
-    paths.forEach((path) => {
-      path.forEach((node) => {
-        if (node.attr.directions && node.attr.directions.length > 0) {
-          node.attr.directions.forEach((dir) => {
-            const key = `${node.pos.x},${node.pos.y}_${dir}`;
-            if (existingRailStubs.has(key)) {
-              erasedStubs.add(key);
-            } else {
-              addedStubs.push({ pos: node.pos, dir });
+    if (bugRailEnabled) {
+      paths.forEach((path) => {
+        path.forEach((node) => {
+          if (node.attr.directions && node.attr.directions.length > 0) {
+            node.attr.directions.forEach((dir) => {
+              const key = `${node.pos.x},${node.pos.y}_${dir}`;
+              if (existingRailStubs.has(key)) {
+                erasedStubs.add(key);
+              } else {
+                addedStubs.push({ pos: node.pos, dir });
+              }
+            });
+          }
+          if (node.attr.isBranch) {
+            if (node.attr.branchOn && node.attr.branchOnDirections) {
+              const vOn = { x: node.pos.x + node.attr.branchOn.x, y: node.pos.y + node.attr.branchOn.y };
+              node.attr.branchOnDirections.forEach((dir) => {
+                const key = `${vOn.x},${vOn.y}_${dir}`;
+                if (existingRailStubs.has(key)) {
+                  erasedStubs.add(key);
+                } else {
+                  addedStubs.push({ pos: vOn, dir });
+                }
+              });
             }
-          });
-        }
-        if (node.attr.isBranch) {
-          if (node.attr.branchOn && node.attr.branchOnDirections) {
-            const vOn = { x: node.pos.x + node.attr.branchOn.x, y: node.pos.y + node.attr.branchOn.y };
-            node.attr.branchOnDirections.forEach((dir) => {
-              const key = `${vOn.x},${vOn.y}_${dir}`;
-              if (existingRailStubs.has(key)) {
-                erasedStubs.add(key);
-              } else {
-                addedStubs.push({ pos: vOn, dir });
-              }
-            });
+            if (node.attr.branchOff && node.attr.branchOffDirections) {
+              const vOff = { x: node.pos.x + node.attr.branchOff.x, y: node.pos.y + node.attr.branchOff.y };
+              node.attr.branchOffDirections.forEach((dir) => {
+                const key = `${vOff.x},${vOff.y}_${dir}`;
+                if (existingRailStubs.has(key)) {
+                  erasedStubs.add(key);
+                } else {
+                  addedStubs.push({ pos: vOff, dir });
+                }
+              });
+            }
           }
-          if (node.attr.branchOff && node.attr.branchOffDirections) {
-            const vOff = { x: node.pos.x + node.attr.branchOff.x, y: node.pos.y + node.attr.branchOff.y };
-            node.attr.branchOffDirections.forEach((dir) => {
-              const key = `${vOff.x},${vOff.y}_${dir}`;
-              if (existingRailStubs.has(key)) {
-                erasedStubs.add(key);
-              } else {
-                addedStubs.push({ pos: vOff, dir });
-              }
-            });
-          }
-        }
+        });
       });
-    });
+    }
 
     // 3. Build 2D Cell State Map for Tile Rasterization
     type CellState = {
@@ -851,23 +865,30 @@ export default function App() {
           const absDx = Math.abs(dx);
           const absDy = Math.abs(dy);
           const isAxisOrDiag = absDx === 0 || absDy === 0 || absDx === absDy;
+          const isOddLength = absDx % 2 !== 0 || absDy % 2 !== 0;
           const steps = Math.max(absDx, absDy);
 
           if (steps > 0 && isAxisOrDiag) {
             const stepX = Math.sign(dx);
             const stepY = Math.sign(dy);
-            const fwdDir = vecToDir(stepX, stepY);
-            const bwdDir = vecToDir(-stepX, -stepY);
+            if (!bugRailEnabled && isOddLength) {
+              for (let s = 1; s <= steps; s++) {
+                getCell(n1.pos.x + s * stepX, n1.pos.y + s * stepY).isError = true;
+              }
+            } else {
+              const fwdDir = vecToDir(stepX, stepY);
+              const bwdDir = vecToDir(-stepX, -stepY);
 
-            if (fwdDir) addStubToCell(n1.pos.x, n1.pos.y, fwdDir);
-            if (bwdDir) addStubToCell(n2.pos.x, n2.pos.y, bwdDir);
+              if (fwdDir) addStubToCell(n1.pos.x, n1.pos.y, fwdDir);
+              if (bwdDir) addStubToCell(n2.pos.x, n2.pos.y, bwdDir);
 
-            if (fwdDir && bwdDir) {
-              const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
-              for (let s = 1; s < steps; s++) {
-                const curX = n1.pos.x + s * stepX;
-                const curY = n1.pos.y + s * stepY;
-                getCell(curX, curY).edgeMask |= pairMask;
+              if (fwdDir && bwdDir) {
+                const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
+                for (let s = 1; s < steps; s++) {
+                  const curX = n1.pos.x + s * stepX;
+                  const curY = n1.pos.y + s * stepY;
+                  getCell(curX, curY).edgeMask |= pairMask;
+                }
               }
             }
           } else if (steps > 0) {
@@ -883,59 +904,85 @@ export default function App() {
           if (node.attr.branchOn) {
             const dx = node.attr.branchOn.x;
             const dy = node.attr.branchOn.y;
-            const steps = Math.max(Math.abs(dx), Math.abs(dy));
-            if (steps > 0) {
-              const stepX = dx / steps;
-              const stepY = dy / steps;
-              const fwdDir = vecToDir(stepX, stepY);
-              const bwdDir = vecToDir(-stepX, -stepY);
-              if (fwdDir) addStubToCell(node.pos.x, node.pos.y, fwdDir);
+            const absDx = Math.abs(dx);
+            const absDy = Math.abs(dy);
+            const isAxisOrDiag = absDx === 0 || absDy === 0 || absDx === absDy;
+            const isOddLength = absDx % 2 !== 0 || absDy % 2 !== 0;
+            const steps = Math.max(absDx, absDy);
+            if (steps > 0 && isAxisOrDiag) {
+              const stepX = Math.sign(dx);
+              const stepY = Math.sign(dy);
+              if (!bugRailEnabled && isOddLength) {
+                for (let s = 1; s <= steps; s++) {
+                  getCell(node.pos.x + s * stepX, node.pos.y + s * stepY).isError = true;
+                }
+              } else {
+                const fwdDir = vecToDir(stepX, stepY);
+                const bwdDir = vecToDir(-stepX, -stepY);
+                if (fwdDir) addStubToCell(node.pos.x, node.pos.y, fwdDir);
 
-              const vOnX = node.pos.x + dx;
-              const vOnY = node.pos.y + dy;
-              const vOnCell = getCell(vOnX, vOnY);
-              vOnCell.isEnd = true;
-              if (node.attr.branchOnOpen) vOnCell.isOpen = true;
-              if (bwdDir) addStubToCell(vOnX, vOnY, bwdDir);
+                const vOnX = node.pos.x + dx;
+                const vOnY = node.pos.y + dy;
+                const vOnCell = getCell(vOnX, vOnY);
+                vOnCell.isEnd = true;
+                if (node.attr.branchOnOpen) vOnCell.isOpen = true;
+                if (bwdDir) addStubToCell(vOnX, vOnY, bwdDir);
 
-              if (fwdDir && bwdDir) {
-                const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
-                for (let s = 1; s < steps; s++) {
-                  const curX = Math.round(node.pos.x + s * stepX);
-                  const curY = Math.round(node.pos.y + s * stepY);
-                  getCell(curX, curY).edgeMask |= pairMask;
+                if (fwdDir && bwdDir) {
+                  const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
+                  for (let s = 1; s < steps; s++) {
+                    const curX = node.pos.x + s * stepX;
+                    const curY = node.pos.y + s * stepY;
+                    getCell(curX, curY).edgeMask |= pairMask;
+                  }
                 }
               }
+            } else if (steps > 0) {
+              getCell(node.pos.x, node.pos.y).isError = true;
+              getCell(node.pos.x + dx, node.pos.y + dy).isError = true;
             }
           }
 
           if (node.attr.branchOff) {
             const dx = node.attr.branchOff.x;
             const dy = node.attr.branchOff.y;
-            const steps = Math.max(Math.abs(dx), Math.abs(dy));
-            if (steps > 0) {
-              const stepX = dx / steps;
-              const stepY = dy / steps;
-              const fwdDir = vecToDir(stepX, stepY);
-              const bwdDir = vecToDir(-stepX, -stepY);
-              if (fwdDir) addStubToCell(node.pos.x, node.pos.y, fwdDir);
-
-              if (fwdDir && bwdDir) {
-                const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
-                for (let s = 1; s < steps; s++) {
-                  const curX = Math.round(node.pos.x + s * stepX);
-                  const curY = Math.round(node.pos.y + s * stepY);
-                  getCell(curX, curY).offEdgeMask |= pairMask;
+            const absDx = Math.abs(dx);
+            const absDy = Math.abs(dy);
+            const isAxisOrDiag = absDx === 0 || absDy === 0 || absDx === absDy;
+            const isOddLength = absDx % 2 !== 0 || absDy % 2 !== 0;
+            const steps = Math.max(absDx, absDy);
+            if (steps > 0 && isAxisOrDiag) {
+              const stepX = Math.sign(dx);
+              const stepY = Math.sign(dy);
+              if (!bugRailEnabled && isOddLength) {
+                for (let s = 1; s <= steps; s++) {
+                  getCell(node.pos.x + s * stepX, node.pos.y + s * stepY).isError = true;
                 }
-              }
+              } else {
+                const fwdDir = vecToDir(stepX, stepY);
+                const bwdDir = vecToDir(-stepX, -stepY);
+                if (fwdDir) addStubToCell(node.pos.x, node.pos.y, fwdDir);
 
-              const vOffX = node.pos.x + dx;
-              const vOffY = node.pos.y + dy;
-              const vOffCell = getCell(vOffX, vOffY);
-              vOffCell.isOffTarget = true;
-              vOffCell.isEnd = true;
-              if (node.attr.branchOffOpen) vOffCell.isOpen = true;
-              if (bwdDir) addStubToCell(vOffX, vOffY, bwdDir);
+                if (fwdDir && bwdDir) {
+                  const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
+                  for (let s = 1; s < steps; s++) {
+                    const curX = node.pos.x + s * stepX;
+                    const curY = node.pos.y + s * stepY;
+                    getCell(curX, curY).offEdgeMask |= pairMask;
+                  }
+                }
+
+                const vOffX = node.pos.x + dx;
+                const vOffY = node.pos.y + dy;
+                const vOffCell = getCell(vOffX, vOffY);
+                vOffCell.isOffTarget = true;
+                vOffCell.isEnd = true;
+                if (node.attr.branchOffOpen) vOffCell.isOpen = true;
+                if (bwdDir) addStubToCell(vOffX, vOffY, bwdDir);
+              }
+            } else if (steps > 0) {
+              getCell(node.pos.x, node.pos.y).isError = true;
+              getCell(node.pos.x + dx, node.pos.y + dy).isError = true;
             }
           }
         }
@@ -963,6 +1010,44 @@ export default function App() {
       }
     });
 
+    // Detect diagonal X-crossings across grid corners when Bug Rail mode is OFF
+    if (!bugRailEnabled) {
+      type CornerState = {
+        slashCells: CellState[];
+        backslashCells: CellState[];
+      };
+      const corners = new Map<string, CornerState>();
+      const getCorner = (kx: number, ky: number): CornerState => {
+        const key = `${kx},${ky}`;
+        let c = corners.get(key);
+        if (!c) {
+          c = { slashCells: [], backslashCells: [] };
+          corners.set(key, c);
+        }
+        return c;
+      };
+
+      cellMap.forEach((cell) => {
+        const mask = cell.solidMask | cell.edgeMask | cell.offEdgeMask;
+        if (mask === 0) return;
+        if ((mask & 2) !== 0) getCorner(cell.x, cell.y).slashCells.push(cell);           // NE
+        if ((mask & 32) !== 0) getCorner(cell.x - 1, cell.y - 1).slashCells.push(cell);  // SW
+        if ((mask & 8) !== 0) getCorner(cell.x, cell.y - 1).backslashCells.push(cell);   // SE
+        if ((mask & 128) !== 0) getCorner(cell.x - 1, cell.y).backslashCells.push(cell); // NW
+      });
+
+      corners.forEach((corner) => {
+        if (corner.slashCells.length > 0 && corner.backslashCells.length > 0) {
+          corner.slashCells.forEach((c) => {
+            c.isError = true;
+          });
+          corner.backslashCells.forEach((c) => {
+            c.isError = true;
+          });
+        }
+      });
+    }
+
     // 4. Draw Tiles on Canvas
     const prevSmoothing = ctx.imageSmoothingEnabled;
     ctx.imageSmoothingEnabled = false;
@@ -972,6 +1057,97 @@ export default function App() {
       if (sprite) {
         ctx.drawImage(sprite, cellLeft, cellTop, size, size);
       }
+    };
+
+    const drawMaskAsOpenEnds = (mask: number, cellLeft: number, cellTop: number) => {
+      for (const b of BIT_ORDER) {
+        if ((mask & b) !== 0 && OPEN_END_TILES[b]) {
+          drawTileUrl(OPEN_END_TILES[b], cellLeft, cellTop);
+        }
+      }
+    };
+
+    const drawOffEdgeLayered = (mask: number, cellLeft: number, cellTop: number) => {
+      if (OFF_EDGE_TILES[mask]) {
+        drawTileUrl(OFF_EDGE_TILES[mask], cellLeft, cellTop);
+        return;
+      }
+      let rem = mask;
+      for (const pair of [34, 136]) {
+        if ((rem & pair) === pair && OFF_EDGE_TILES[pair]) {
+          drawTileUrl(OFF_EDGE_TILES[pair], cellLeft, cellTop);
+          rem &= ~pair;
+        }
+      }
+      for (const pair of [17, 68]) {
+        if ((rem & pair) === pair && EDGE_TILES[pair]) {
+          drawTileUrl(EDGE_TILES[pair], cellLeft, cellTop);
+          rem &= ~pair;
+        }
+      }
+      if (rem !== 0) {
+        drawMaskAsOpenEnds(rem, cellLeft, cellTop);
+      }
+    };
+
+    const drawEdgeLayered = (mask: number, cellLeft: number, cellTop: number) => {
+      if (EDGE_TILES[mask]) {
+        drawTileUrl(EDGE_TILES[mask], cellLeft, cellTop);
+        return;
+      }
+      let rem = mask;
+      for (const pair of [17, 68, 34, 136]) {
+        if ((rem & pair) === pair && EDGE_TILES[pair]) {
+          drawTileUrl(EDGE_TILES[pair], cellLeft, cellTop);
+          rem &= ~pair;
+        }
+      }
+      if (rem !== 0) {
+        drawMaskAsOpenEnds(rem, cellLeft, cellTop);
+      }
+    };
+
+    const drawNodeLayered = (cell: CellState, cellLeft: number, cellTop: number) => {
+      if (cell.isBranch) {
+        let matchedBranch: number | undefined;
+        for (const bm of BRANCH_MASKS) {
+          if ((cell.solidMask & bm) === bm && NORMAL_NODE_TILES[bm]) {
+            matchedBranch = bm;
+            break;
+          }
+        }
+        if (matchedBranch !== undefined) {
+          drawMaskAsOpenEnds(cell.solidMask & ~matchedBranch, cellLeft, cellTop);
+          drawTileUrl(NORMAL_NODE_TILES[matchedBranch], cellLeft, cellTop);
+        } else {
+          drawMaskAsOpenEnds(cell.solidMask, cellLeft, cellTop);
+        }
+        return;
+      }
+
+      if (cell.isOffTarget) {
+        let matchedOff: number | undefined;
+        for (const keyStr of Object.keys(OFF_NODE_TILES)) {
+          const om = Number(keyStr);
+          if ((cell.solidMask & om) === om) {
+            matchedOff = om;
+            break;
+          }
+        }
+        if (matchedOff !== undefined) {
+          drawMaskAsOpenEnds(cell.solidMask & ~matchedOff, cellLeft, cellTop);
+          drawTileUrl(OFF_NODE_TILES[matchedOff], cellLeft, cellTop);
+        } else {
+          drawMaskAsOpenEnds(cell.solidMask, cellLeft, cellTop);
+          const firstBit = BIT_ORDER.find((b) => (cell.solidMask & b) !== 0);
+          if (firstBit !== undefined && NORMAL_NODE_TILES[firstBit]) {
+            drawTileUrl(NORMAL_NODE_TILES[firstBit], cellLeft, cellTop);
+          }
+        }
+        return;
+      }
+
+      drawMaskAsOpenEnds(cell.solidMask, cellLeft, cellTop);
     };
 
     const countBits = (mask: number) => {
@@ -999,28 +1175,30 @@ export default function App() {
       // Evaluate error conditions: curve 2x2 zone intrusion or out-of-table bitmask
       let cellError = cell.isError;
 
-      if (cell.curveZoneCount > 1) {
-        cellError = true;
-      } else if (
-        cell.curveZoneCount === 1 &&
-        (cell.solidMask !== 0 ||
-          cell.edgeMask !== 0 ||
-          cell.offEdgeMask !== 0 ||
-          cell.hasErasedLine ||
-          cell.isBranch ||
-          cell.isOffTarget)
-      ) {
-        cellError = true;
-      }
+      if (!bugRailEnabled) {
+        if (cell.curveZoneCount > 1) {
+          cellError = true;
+        } else if (
+          cell.curveZoneCount === 1 &&
+          (cell.solidMask !== 0 ||
+            cell.edgeMask !== 0 ||
+            cell.offEdgeMask !== 0 ||
+            cell.hasErasedLine ||
+            cell.isBranch ||
+            cell.isOffTarget)
+        ) {
+          cellError = true;
+        }
 
-      if (cell.edgeMask !== 0 && cell.offEdgeMask !== 0) {
-        cellError = true;
-      }
-      if (cell.offEdgeMask !== 0 && !OFF_EDGE_TILES[cell.offEdgeMask]) {
-        cellError = true;
-      }
-      if (cell.edgeMask !== 0 && !EDGE_TILES[cell.edgeMask]) {
-        cellError = true;
+        if (cell.edgeMask !== 0 && cell.offEdgeMask !== 0) {
+          cellError = true;
+        }
+        if (cell.offEdgeMask !== 0 && !OFF_EDGE_TILES[cell.offEdgeMask]) {
+          cellError = true;
+        }
+        if (cell.edgeMask !== 0 && !EDGE_TILES[cell.edgeMask]) {
+          cellError = true;
+        }
       }
 
       const bitCount = countBits(cell.solidMask);
@@ -1030,7 +1208,7 @@ export default function App() {
         if (cell.isBranch) {
           if (BRANCH_MASKS.has(cell.solidMask) && NORMAL_NODE_TILES[cell.solidMask]) {
             nodeTileUrl = NORMAL_NODE_TILES[cell.solidMask];
-          } else {
+          } else if (!bugRailEnabled) {
             cellError = true;
           }
         } else if (cell.isOffTarget) {
@@ -1038,20 +1216,20 @@ export default function App() {
             nodeTileUrl = cell.isOpen
               ? OPEN_END_TILES[cell.solidMask]
               : NORMAL_NODE_TILES[cell.solidMask];
-            if (!nodeTileUrl) cellError = true;
+            if (!nodeTileUrl && !bugRailEnabled) cellError = true;
           } else {
             nodeTileUrl = OFF_NODE_TILES[cell.solidMask];
-            if (!nodeTileUrl) cellError = true;
+            if (!nodeTileUrl && !bugRailEnabled) cellError = true;
           }
         } else {
           if (bitCount === 1) {
             nodeTileUrl = cell.isOpen
               ? OPEN_END_TILES[cell.solidMask]
               : NORMAL_NODE_TILES[cell.solidMask];
-            if (!nodeTileUrl) cellError = true;
+            if (!nodeTileUrl && !bugRailEnabled) cellError = true;
           } else if (!BRANCH_MASKS.has(cell.solidMask) && NORMAL_NODE_TILES[cell.solidMask]) {
             nodeTileUrl = NORMAL_NODE_TILES[cell.solidMask];
-          } else {
+          } else if (!bugRailEnabled) {
             cellError = true;
           }
         }
@@ -1064,8 +1242,12 @@ export default function App() {
       }
 
       // Layer 1: OFF dashed rail edges
-      if (cell.offEdgeMask !== 0 && OFF_EDGE_TILES[cell.offEdgeMask]) {
-        drawTileUrl(OFF_EDGE_TILES[cell.offEdgeMask], cellLeft, cellTop);
+      if (cell.offEdgeMask !== 0) {
+        if (OFF_EDGE_TILES[cell.offEdgeMask]) {
+          drawTileUrl(OFF_EDGE_TILES[cell.offEdgeMask], cellLeft, cellTop);
+        } else if (bugRailEnabled) {
+          drawOffEdgeLayered(cell.offEdgeMask, cellLeft, cellTop);
+        }
       }
 
       // Layer 2: 3-cell curve tiles
@@ -1074,13 +1256,19 @@ export default function App() {
       });
 
       // Layer 3: Straight Edge tiles (17, 68, 34, 136)
-      if (cell.edgeMask !== 0 && EDGE_TILES[cell.edgeMask]) {
-        drawTileUrl(EDGE_TILES[cell.edgeMask], cellLeft, cellTop);
+      if (cell.edgeMask !== 0) {
+        if (EDGE_TILES[cell.edgeMask]) {
+          drawTileUrl(EDGE_TILES[cell.edgeMask], cellLeft, cellTop);
+        } else if (bugRailEnabled) {
+          drawEdgeLayered(cell.edgeMask, cellLeft, cellTop);
+        }
       }
 
-      // Layer 4: Node / OffNode / OpenEnd tiles
+      // Layer 4: Node / OffNode / OpenEnd tiles (or transparent layered decomposition in Bug Rail mode)
       if (nodeTileUrl) {
         drawTileUrl(nodeTileUrl, cellLeft, cellTop);
+      } else if (bitCount > 0 && bugRailEnabled) {
+        drawNodeLayered(cell, cellLeft, cellTop);
       }
     });
 
@@ -1167,7 +1355,7 @@ export default function App() {
       }
     });
 
-  }, [paths, origin, zoom, offset, usedPrefixes, mapMode, canvasSize, tilesReady, scaleLevel]);
+  }, [paths, origin, zoom, offset, usedPrefixes, mapMode, canvasSize, tilesReady, scaleLevel, bugRailEnabled]);
 
   // --- Interaction ---
 
@@ -1204,10 +1392,75 @@ export default function App() {
   return (
     <div className="flex flex-col h-screen bg-white text-black overflow-hidden">
       {/* Cream Banner Title Header */}
-      <header className="bg-[#fcf4d9] px-6 py-3 shrink-0">
+      <header className="bg-[#fcf4d9] px-6 py-3 shrink-0 flex items-center justify-between">
         <h1 className="text-[28px] leading-tight font-bold text-black [text-shadow:2px_2px_3px_rgba(0,0,0,0.22)]">
           NVS翻訳ツール
         </h1>
+
+        <div
+          className="relative"
+          onMouseEnter={() => setIsLockHovered(true)}
+          onMouseLeave={() => setIsLockHovered(false)}
+        >
+          <button
+            type="button"
+            aria-label="あいことば"
+            className={`p-1.5 rounded-[3px] transition-colors cursor-pointer ${
+              bugRailUnlocked
+                ? 'text-amber-700 hover:bg-[#f2e6c2]'
+                : 'text-[#6b6456] hover:text-black hover:bg-[#f2e6c2]'
+            }`}
+          >
+            {bugRailUnlocked ? <Unlock className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
+          </button>
+
+          {showLockPopover && (
+            <div className="absolute right-0 top-full pt-1.5 z-50">
+              <div className="w-72 bg-white border border-[#9e9e9e] rounded-[3px] shadow-md p-3 text-xs text-black">
+                <p className="text-[#333333] mb-2 leading-snug">
+                  あいことばを入れるとバグレールを使えるようになります
+                </p>
+                <input
+                  type="text"
+                  value={passphrase}
+                  onChange={(e) => setPassphrase(e.target.value)}
+                  onFocus={() => setIsLockFocused(true)}
+                  onBlur={() => setIsLockFocused(false)}
+                  placeholder="あいことばを入力"
+                  className="w-full px-2 py-1 text-xs border border-[#767676] rounded-[3px] bg-white text-black focus:outline-none focus:border-[#3b6e9c]"
+                />
+                {(isPassphraseValid || bugRailUnlocked) && (
+                  <div className="mt-2 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        if (!bugRailUnlocked) {
+                          setBugRailUnlocked(true);
+                          setBugRailEnabled(true);
+                        } else {
+                          setBugRailEnabled((prev) => !prev);
+                        }
+                      }}
+                      className={bugRailEnabled ? activeBtn : inactiveBtn}
+                    >
+                      {!bugRailUnlocked
+                        ? 'バグレールを解放'
+                        : bugRailEnabled
+                        ? 'バグレール: ON'
+                        : 'バグレール: OFF'}
+                    </button>
+                    {bugRailUnlocked && (
+                      <span className="text-[11px] text-[#555555]">
+                        {bugRailEnabled ? '有効中' : '停止中'}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
       </header>
 
       {/* Simple Classic Toolbar */}
@@ -1273,6 +1526,17 @@ export default function App() {
               表示リセット
             </button>
           </div>
+
+          {bugRailUnlocked && (
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={() => setBugRailEnabled((prev) => !prev)}
+                className={bugRailEnabled ? activeBtn : inactiveBtn}
+              >
+                バグレール: {bugRailEnabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+          )}
         </div>
 
         {warning && (
@@ -1304,13 +1568,15 @@ export default function App() {
           />
         </div>
 
-        {/* Code Editor Panel */}
-        <div className="h-1/3 min-h-[170px] bg-white border-t border-[#9e9e9e] flex flex-col">
-            <div className="px-6 py-2.5 border-b border-[#d4d4d4] flex flex-wrap items-center justify-between gap-2 bg-white">
+        {/* Code Editor Panel (compact ~1.5 lines) */}
+        <div className="shrink-0 bg-white border-t border-[#9e9e9e] flex flex-col">
+            <div className="px-6 py-1.5 border-b border-[#d4d4d4] flex flex-wrap items-center justify-between gap-2 bg-white">
               <div className="flex flex-wrap items-baseline gap-3">
-                <h2 className="text-lg font-bold text-black">NVSコード</h2>
+                <h2 className="text-sm font-bold text-black">NVSコード</h2>
                 <span className="text-xs text-[#333333]">
-                  * 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復 / e,w,s,n,ne,nw,se,sw 半マス線・消去
+                  {bugRailEnabled
+                    ? '* 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復 / e,w,s,n,ne,nw,se,sw 半マス線・消去'
+                    : '* 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復'}
                 </span>
               </div>
               <button
@@ -1324,7 +1590,7 @@ export default function App() {
               value={code}
               onChange={(e) => setCode(e.target.value)}
               spellCheck={false}
-              className="flex-1 px-6 py-3 bg-white text-black font-mono text-sm resize-none focus:outline-none leading-relaxed"
+              className="h-[46px] px-6 py-2 bg-white text-black font-mono text-sm resize-none focus:outline-none leading-snug overflow-y-auto"
               placeholder="NVSコードを入力してください... (例: /(0,0)(2,0)(2,2)*)"
             />
           </div>
