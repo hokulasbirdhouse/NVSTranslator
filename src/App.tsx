@@ -12,6 +12,33 @@ import {
   getRailSprite,
   loadAllRailTiles,
 } from './railTiles';
+import { BRANCH_MENU_ICONS, CURVE_MENU_ICONS, STRAIGHT_MENU_ICONS } from './menuIcons';
+import {
+  DrawGraph,
+  DrawSegment,
+  EMPTY_GRAPH,
+  LongPressMenuTarget,
+  canonicalSegment,
+  cloneGraph,
+  computeNodeMasks,
+  findBlockSegmentAt,
+  findEndpointAt,
+  findHitSegment,
+  findLongPressTarget,
+  findNodeNear,
+  getBlockColor,
+  graphToNVS,
+  pathsToDrawGraph,
+  posKey,
+  removeSegmentBlock,
+  removeSegmentById,
+  sanitizeGraph,
+  setSegmentBlockPrefix,
+  toggleOpenEndpoint,
+  toggleSegmentBlockDir,
+  tryAddSegment,
+  validateGraph,
+} from './drawingLogic';
 
 // --- Passphrase Verification (SHA-256) ---
 
@@ -373,7 +400,7 @@ const parseVector = (s: string): Vector => {
 // --- Main Component ---
 
 export default function App() {
-  const [code, setCode] = useState<string>('7/(0,0)*W→(-2,0)W←_(2,-2)(2,2)*;(1,0)*(0,2)^(-2,2)*;(-1,1)*(0,-4)*');
+  const [code, setCode] = useState<string>('');
   const [scaleLevel, setScaleLevel] = useState<0.5 | 1 | 2>(1);
   const scaleLevelRef = useRef<0.5 | 1 | 2>(1);
   const [mapMode, setMapMode] = useState<'horizontal' | 'vertical'>('horizontal');
@@ -394,6 +421,68 @@ export default function App() {
   const [bugRailEnabled, setBugRailEnabled] = useState(false);
   const [isLockHovered, setIsLockHovered] = useState(false);
   const [isLockFocused, setIsLockFocused] = useState(false);
+
+  // --- Drawing Mode State ---
+  const MAX_UNDO = 20;
+  const [appMode, setAppMode] = useState<'decode' | 'draw'>('decode');
+  const [drawTool, setDrawTool] = useState<'draw' | 'move' | 'erase'>('draw');
+  const [drawGraph, setDrawGraph] = useState<DrawGraph>(EMPTY_GRAPH);
+  const [undoStack, setUndoStack] = useState<DrawGraph[]>([]);
+  const [drawOverlayPos, setDrawOverlayPos] = useState<Vector | null>(null);
+  const [unlockedPartCount, setUnlockedPartCount] = useState<number>(1);
+  const [warpPreview, setWarpPreview] = useState<{
+    srcSeg: DrawSegment;
+    newP1: Vector;
+    newP2: Vector;
+    curve?: 'up' | 'down';
+    isValid: boolean;
+  } | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [longPressMenu, setLongPressMenu] = useState<{
+    target: LongPressMenuTarget;
+    fingerX: number;
+    fingerY: number;
+    openedAt: number;
+  } | null>(null);
+
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const twoFingerPanRef = useRef<{ midX: number; midY: number; offsetX: number; offsetY: number } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const drawSessionRef = useRef<{
+    pointerId: number;
+    anchor: Vector;
+    startClient: { x: number; y: number };
+    startLocal: { x: number; y: number };
+    startGrid: Vector;
+    middleGrabSeg: DrawSegment | null;
+    moved: boolean;
+    longPressTriggered: boolean;
+    didMutate: boolean;
+    snapshot: DrawGraph;
+    currentGraph: DrawGraph;
+    backStack: Array<{ anchor: Vector; addedSegId: string | null }>;
+  } | null>(null);
+  const warpSessionRef = useRef<{
+    pointerId: number;
+    srcSeg: DrawSegment;
+    grabGrid: Vector;
+    snapshot: DrawGraph;
+    baseGraph: DrawGraph;
+    carryP1Open: boolean;
+    carryP2Open: boolean;
+    dx: number;
+    dy: number;
+    candidate: DrawGraph | null;
+    isValid: boolean;
+  } | null>(null);
+  const eraseSessionRef = useRef<{
+    pointerId: number;
+    prevGrid: Vector;
+    snapshot: DrawGraph;
+    currentGraph: DrawGraph;
+    didErase: boolean;
+    erasedBlockSegIds: Set<string>;
+  } | null>(null);
 
   const isPassphraseValid = useMemo(() => {
     const trimmed = passphrase.trim();
@@ -473,6 +562,7 @@ export default function App() {
     scaleLevelRef.current = nextLevel;
     setScaleLevel(nextLevel);
     setZoom(newZoom);
+    setLongPressMenu(null);
     updateClampedOffset(newOffsetX, newOffsetY, newZoom);
   };
 
@@ -496,6 +586,7 @@ export default function App() {
     scaleLevelRef.current = targetLevel;
     setScaleLevel(targetLevel);
     setZoom(newZoom);
+    setLongPressMenu(null);
     updateClampedOffset(targetX, targetY, newZoom);
   };
 
@@ -1383,21 +1474,7 @@ export default function App() {
         ctx.save();
         ctx.translate(arrowX, arrowY);
 
-        let blockColor = '#FFCCAA';
-        if (n1.attr.blockPrefix === 'N') {
-          blockColor = '#4ade80';
-        } else if (n1.attr.blockPrefix) {
-          const prefixIndex = usedPrefixes.indexOf(n1.attr.blockPrefix);
-          const totalUsed = usedPrefixes.length;
-
-          if (prefixIndex !== -1) {
-            const shuffledIndex = (prefixIndex * 7) % totalUsed;
-            const hue = 40 + (shuffledIndex * (280 / Math.max(1, totalUsed - 1)));
-            const saturation = 70 + (prefixIndex % 3) * 10;
-            const lightness = 45 + (prefixIndex % 2) * 10;
-            blockColor = `hsl(${hue}, ${saturation}%, ${lightness}%)`;
-          }
-        }
+        const blockColor = getBlockColor(n1.attr.blockPrefix, usedPrefixes);
 
         ctx.fillStyle = blockColor;
         ctx.beginPath();
@@ -1433,34 +1510,755 @@ export default function App() {
       }
     });
 
-  }, [paths, origin, zoom, offset, usedPrefixes, mapMode, canvasSize, tilesReady, scaleLevel, bugRailEnabled]);
+    // 6. Active Drawing Mode Anchor & Warp Preview Overlays
+    if (appMode === 'draw' && warpPreview) {
+      const { srcSeg, newP1, newP2, curve, isValid } = warpPreview;
+      const strokeColor = isValid ? '#facc15' : '#ef4444';
+      const fillTint = isValid ? 'rgba(250, 204, 21, 0.22)' : 'rgba(239, 68, 68, 0.22)';
+
+      ctx.save();
+      // Highlight source rail being grabbed
+      ctx.beginPath();
+      const sp1x = offset.x + srcSeg.p1.x * size;
+      const sp1y = offset.y - srcSeg.p1.y * size;
+      const sp2x = offset.x + srcSeg.p2.x * size;
+      const sp2y = offset.y - srcSeg.p2.y * size;
+      ctx.moveTo(sp1x, sp1y);
+      if (srcSeg.curve) {
+        const scg = getCurveGeometry(srcSeg.p1, srcSeg.p2, srcSeg.curve);
+        if (scg) {
+          ctx.quadraticCurveTo(
+            offset.x + scg.ctrlX * size,
+            offset.y - scg.ctrlY * size,
+            sp2x,
+            sp2y
+          );
+        } else {
+          ctx.lineTo(sp2x, sp2y);
+        }
+      } else {
+        ctx.lineTo(sp2x, sp2y);
+      }
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+      ctx.lineWidth = Math.max(3, 5 * zoom);
+      ctx.setLineDash([6 * zoom, 4 * zoom]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Destination preview track
+      const np1x = offset.x + newP1.x * size;
+      const np1y = offset.y - newP1.y * size;
+      const np2x = offset.x + newP2.x * size;
+      const np2y = offset.y - newP2.y * size;
+      ctx.beginPath();
+      ctx.moveTo(np1x, np1y);
+      if (curve) {
+        const ncg = getCurveGeometry(newP1, newP2, curve);
+        if (ncg) {
+          ctx.quadraticCurveTo(
+            offset.x + ncg.ctrlX * size,
+            offset.y - ncg.ctrlY * size,
+            np2x,
+            np2y
+          );
+        } else {
+          ctx.lineTo(np2x, np2y);
+        }
+      } else {
+        ctx.lineTo(np2x, np2y);
+      }
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = Math.max(3, 4 * zoom);
+      ctx.stroke();
+
+      // Yellow (or Red if invalid) borders on destination endpoint cells
+      const drawEndpointBox = (gx: number, gy: number) => {
+        const left = offset.x + (gx - 0.5) * size;
+        const top = offset.y - (gy + 0.5) * size;
+        ctx.fillStyle = fillTint;
+        ctx.fillRect(left, top, size, size);
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = Math.max(2.5, 3 * zoom);
+        ctx.strokeRect(left + 1.5, top + 1.5, size - 3, size - 3);
+      };
+      drawEndpointBox(newP1.x, newP1.y);
+      drawEndpointBox(newP2.x, newP2.y);
+      ctx.restore();
+    } else if (appMode === 'draw' && drawOverlayPos) {
+      const cx = offset.x + drawOverlayPos.x * size;
+      const cy = offset.y - drawOverlayPos.y * size;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, size * 0.42, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
+      ctx.lineWidth = Math.max(2, 2.5 * zoom);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, size * 0.42 + 2, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+  }, [paths, origin, zoom, offset, usedPrefixes, mapMode, canvasSize, tilesReady, scaleLevel, bugRailEnabled, appMode, drawOverlayPos, warpPreview]);
+
+  // --- Drawing Mode Actions ---
+
+  const clearLongPressTimer = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      clearLongPressTimer();
+    };
+  }, []);
+
+  const pushUndoSnapshot = (snapshot: DrawGraph) => {
+    setUndoStack((prev) => [...prev.slice(-(MAX_UNDO - 1)), cloneGraph(snapshot)]);
+  };
+
+  const applyNewGraph = (nextGraph: DrawGraph, recordSnapshot?: DrawGraph) => {
+    if (recordSnapshot) {
+      pushUndoSnapshot(recordSnapshot);
+    }
+    setDrawGraph(nextGraph);
+    setCode(graphToNVS(nextGraph));
+  };
+
+  const handleSwitchAppMode = (nextMode: 'decode' | 'draw') => {
+    if (nextMode === appMode) return;
+    clearLongPressTimer();
+    setLongPressMenu(null);
+    setDrawOverlayPos(null);
+    setWarpPreview(null);
+    drawSessionRef.current = null;
+    warpSessionRef.current = null;
+    eraseSessionRef.current = null;
+
+    if (nextMode === 'draw') {
+      const imported = pathsToDrawGraph(paths);
+      let maxLetterIdx = 1;
+      imported.segments.forEach((s) => {
+        if (s.block?.prefix && s.block.prefix.length === 1) {
+          const codePoint = s.block.prefix.charCodeAt(0);
+          if (codePoint >= 65 && codePoint <= 90) {
+            maxLetterIdx = Math.max(maxLetterIdx, codePoint - 64);
+          }
+        }
+      });
+      setUnlockedPartCount((prev) => Math.max(prev, maxLetterIdx));
+      setDrawGraph(imported);
+      setUndoStack([]);
+      setDrawTool('draw');
+    }
+    setAppMode(nextMode);
+  };
+
+  const handleUndo = () => {
+    if (undoStack.length === 0) return;
+    clearLongPressTimer();
+    setLongPressMenu(null);
+    setDrawOverlayPos(null);
+    setWarpPreview(null);
+    const prev = undoStack[undoStack.length - 1];
+    setUndoStack((s) => s.slice(0, -1));
+    setDrawGraph(prev);
+    setCode(graphToNVS(prev));
+  };
+
+  const handleResetDraw = () => {
+    clearLongPressTimer();
+    setLongPressMenu(null);
+    setDrawOverlayPos(null);
+    setWarpPreview(null);
+    if (drawGraph.segments.length > 0) {
+      pushUndoSnapshot(drawGraph);
+    }
+    setDrawGraph(EMPTY_GRAPH);
+    setCode('');
+  };
+
+  const handleCopyCode = async () => {
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1500);
+    } catch {
+      // Fallback ignored if clipboard blocked
+    }
+  };
+
+  const clientToGrid = (clientX: number, clientY: number): { localX: number; localY: number; gx: number; gy: number } | null => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    const localX = clientX - rect.left;
+    const localY = clientY - rect.top;
+    const size = GRID_SIZE * zoom;
+    const gx = (localX - offset.x) / size;
+    const gy = (offset.y - localY) / size;
+    return { localX, localY, gx, gy };
+  };
+
+  const openMenuForTarget = (target: LongPressMenuTarget, fingerLocal?: { x: number; y: number }) => {
+    const size = GRID_SIZE * zoom;
+    const fingerX = fingerLocal ? fingerLocal.x : offset.x + target.pos.x * size;
+    const fingerY = fingerLocal ? fingerLocal.y : offset.y - target.pos.y * size;
+    setLongPressMenu({
+      target,
+      fingerX,
+      fingerY,
+      openedAt: performance.now(),
+    });
+  };
+
+  const handleSelectMenuBranch = (onDir: Direction) => {
+    if (!longPressMenu || longPressMenu.target.type !== 'branch') return;
+    if (performance.now() - longPressMenu.openedAt < 240) return;
+    const { nodeKey } = longPressMenu.target;
+    const candidate = sanitizeGraph({
+      ...drawGraph,
+      branches: { ...drawGraph.branches, [nodeKey]: onDir },
+    });
+    if (validateGraph(candidate, mapBounds)) {
+      applyNewGraph(candidate, drawGraph);
+    }
+    setLongPressMenu(null);
+  };
+
+  const handleSelectMenuCurve = (curve: 'up' | 'down' | 'straight') => {
+    if (!longPressMenu) return;
+    if (performance.now() - longPressMenu.openedAt < 240) return;
+    const target = longPressMenu.target;
+    if (target.type === 'segment-menu') {
+      const candidate = sanitizeGraph({
+        ...drawGraph,
+        segments: drawGraph.segments.map((s) => {
+          if (s.id !== target.segId) return s;
+          return curve === 'straight'
+            ? canonicalSegment(s.p1, s.p2, undefined, s.block)
+            : canonicalSegment(s.p1, s.p2, curve, s.block);
+        }),
+      });
+      if (validateGraph(candidate, mapBounds)) {
+        applyNewGraph(candidate, drawGraph);
+      }
+    } else if (target.type === 'corner-curve' && curve !== 'straight') {
+      const newSeg = canonicalSegment(target.p1, target.p2, curve);
+      const candidate = sanitizeGraph({
+        ...drawGraph,
+        segments: [
+          ...drawGraph.segments.filter((s) => s.id !== target.seg1Id && s.id !== target.seg2Id),
+          newSeg,
+        ],
+      });
+      if (validateGraph(candidate, mapBounds)) {
+        applyNewGraph(candidate, drawGraph);
+      }
+    }
+    setLongPressMenu(null);
+  };
+
+  const handleSelectMenuPart = (prefix: string) => {
+    if (!longPressMenu || longPressMenu.target.type !== 'segment-menu') return;
+    if (performance.now() - longPressMenu.openedAt < 240) return;
+    const next = setSegmentBlockPrefix(drawGraph, longPressMenu.target.segId, prefix);
+    if (validateGraph(next, mapBounds)) {
+      applyNewGraph(next, drawGraph);
+    }
+    setLongPressMenu(null);
+  };
 
   // --- Interaction ---
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    // 2-finger touch panning works in any mode/tool
+    if (pointersRef.current.size === 2) {
+      clearLongPressTimer();
+      setDrawOverlayPos(null);
+      setWarpPreview(null);
+      if (drawSessionRef.current?.didMutate) {
+        pushUndoSnapshot(drawSessionRef.current.snapshot);
+      }
+      if (eraseSessionRef.current?.didErase) {
+        pushUndoSnapshot(eraseSessionRef.current.snapshot);
+      }
+      drawSessionRef.current = null;
+      warpSessionRef.current = null;
+      eraseSessionRef.current = null;
+      activePointerIdRef.current = null;
+      setIsDragging(false);
+
+      const pts = Array.from(pointersRef.current.values() as Iterable<Vector>);
+      twoFingerPanRef.current = {
+        midX: (pts[0].x + pts[1].x) / 2,
+        midY: (pts[0].y + pts[1].y) / 2,
+        offsetX: offset.x,
+        offsetY: offset.y,
+      };
+      return;
+    }
+
+    if (pointersRef.current.size > 2) return;
+
+    const isPanAction =
+      appMode === 'decode' ||
+      drawTool === 'move' ||
+      (e.pointerType === 'mouse' && (e.button === 1 || e.button === 2));
+
+    if (isPanAction) {
+      if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+      if (activePointerIdRef.current !== null) return;
+      activePointerIdRef.current = e.pointerId;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setIsDragging(true);
+      setLongPressMenu(null);
+      dragStart.current = { x: e.clientX - offset.x, y: e.clientY - offset.y };
+      return;
+    }
+
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    if (activePointerIdRef.current !== null) return;
-    activePointerIdRef.current = e.pointerId;
+    const coords = clientToGrid(e.clientX, e.clientY);
+    if (!coords) return;
+
+    setLongPressMenu(null);
     e.currentTarget.setPointerCapture(e.pointerId);
-    setIsDragging(true);
-    dragStart.current = { x: e.clientX - offset.x, y: e.clientY - offset.y };
+
+    if (drawTool === 'erase') {
+      const snapshot = cloneGraph(drawGraph);
+      let current = cloneGraph(drawGraph);
+      let didErase = false;
+      const erasedBlockSegIds = new Set<string>();
+
+      const blockHit = findBlockSegmentAt(current, coords.gx, coords.gy, 0.52);
+      if (blockHit) {
+        current = removeSegmentBlock(current, blockHit.id);
+        erasedBlockSegIds.add(blockHit.id);
+        didErase = true;
+      } else {
+        const hit = findHitSegment(current, coords.gx, coords.gy, 0.52);
+        if (hit) {
+          current = removeSegmentById(current, hit.id);
+          didErase = true;
+        }
+      }
+
+      if (didErase) {
+        setDrawGraph(current);
+        setCode(graphToNVS(current));
+      }
+      eraseSessionRef.current = {
+        pointerId: e.pointerId,
+        prevGrid: { x: coords.gx, y: coords.gy },
+        snapshot,
+        currentGraph: current,
+        didErase,
+        erasedBlockSegIds,
+      };
+      return;
+    }
+
+    // drawTool === 'draw'
+    const nearNode = findNodeNear(drawGraph, coords.gx, coords.gy, 0.45);
+    const middleGrabSeg = nearNode ? null : findHitSegment(drawGraph, coords.gx, coords.gy, 0.55);
+
+    const ax = Math.max(mapBounds.minX, Math.min(mapBounds.maxX, Math.round(coords.gx)));
+    const ay = Math.max(mapBounds.minY, Math.min(mapBounds.maxY, Math.round(coords.gy)));
+    const snapshot = cloneGraph(drawGraph);
+    const current = cloneGraph(drawGraph);
+
+    drawSessionRef.current = {
+      pointerId: e.pointerId,
+      anchor: { x: ax, y: ay },
+      startClient: { x: e.clientX, y: e.clientY },
+      startLocal: { x: coords.localX, y: coords.localY },
+      startGrid: { x: coords.gx, y: coords.gy },
+      middleGrabSeg,
+      moved: false,
+      longPressTriggered: false,
+      didMutate: false,
+      snapshot,
+      currentGraph: current,
+      backStack: [],
+    };
+    if (!middleGrabSeg) {
+      setDrawOverlayPos({ x: ax, y: ay });
+    }
+
+    clearLongPressTimer();
+    longPressTimerRef.current = window.setTimeout(() => {
+      const session = drawSessionRef.current;
+      if (!session || session.pointerId !== e.pointerId || session.moved) return;
+      const target = findLongPressTarget(
+        session.currentGraph,
+        session.startGrid.x,
+        session.startGrid.y,
+        mapBounds
+      );
+      if (target) {
+        session.longPressTriggered = true;
+        setDrawOverlayPos(null);
+        openMenuForTarget(target, session.startLocal);
+      }
+    }, 420);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isDragging || activePointerIdRef.current !== e.pointerId) return;
-    updateClampedOffset(
-      e.clientX - dragStart.current.x,
-      e.clientY - dragStart.current.y
-    );
+    if (pointersRef.current.has(e.pointerId)) {
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+
+    if (twoFingerPanRef.current && pointersRef.current.size >= 2) {
+      const pts = Array.from(pointersRef.current.values() as Iterable<Vector>);
+      const curMidX = (pts[0].x + pts[1].x) / 2;
+      const curMidY = (pts[0].y + pts[1].y) / 2;
+      updateClampedOffset(
+        twoFingerPanRef.current.offsetX + (curMidX - twoFingerPanRef.current.midX),
+        twoFingerPanRef.current.offsetY + (curMidY - twoFingerPanRef.current.midY)
+      );
+      return;
+    }
+
+    if (isDragging && activePointerIdRef.current === e.pointerId) {
+      updateClampedOffset(
+        e.clientX - dragStart.current.x,
+        e.clientY - dragStart.current.y
+      );
+      return;
+    }
+
+    if (appMode !== 'draw') return;
+
+    const coords = clientToGrid(e.clientX, e.clientY);
+    if (!coords) return;
+
+    if (eraseSessionRef.current && eraseSessionRef.current.pointerId === e.pointerId) {
+      const session = eraseSessionRef.current;
+      const dx = coords.gx - session.prevGrid.x;
+      const dy = coords.gy - session.prevGrid.y;
+      const dist = Math.hypot(dx, dy);
+      const samples = Math.max(1, Math.ceil(dist / 0.28));
+      let changed = false;
+
+      for (let i = 1; i <= samples; i++) {
+        const sx = session.prevGrid.x + (dx * i) / samples;
+        const sy = session.prevGrid.y + (dy * i) / samples;
+        const blockHit = findBlockSegmentAt(session.currentGraph, sx, sy, 0.52);
+        if (blockHit && !session.erasedBlockSegIds.has(blockHit.id)) {
+          session.currentGraph = removeSegmentBlock(session.currentGraph, blockHit.id);
+          session.erasedBlockSegIds.add(blockHit.id);
+          session.didErase = true;
+          changed = true;
+        } else {
+          const hit = findHitSegment(session.currentGraph, sx, sy, 0.52);
+          if (hit && !session.erasedBlockSegIds.has(hit.id)) {
+            session.currentGraph = removeSegmentById(session.currentGraph, hit.id);
+            session.didErase = true;
+            changed = true;
+          }
+        }
+      }
+      session.prevGrid = { x: coords.gx, y: coords.gy };
+      if (changed) {
+        setDrawGraph(session.currentGraph);
+        setCode(graphToNVS(session.currentGraph));
+      }
+      return;
+    }
+
+    // Active rail warp drag
+    if (warpSessionRef.current && warpSessionRef.current.pointerId === e.pointerId) {
+      const ws = warpSessionRef.current;
+      const dx = Math.round(coords.gx - ws.grabGrid.x);
+      const dy = Math.round(coords.gy - ws.grabGrid.y);
+      const newP1 = { x: ws.srcSeg.p1.x + dx, y: ws.srcSeg.p1.y + dy };
+      const newP2 = { x: ws.srcSeg.p2.x + dx, y: ws.srcSeg.p2.y + dy };
+
+      if (dx === 0 && dy === 0) {
+        ws.dx = 0;
+        ws.dy = 0;
+        ws.candidate = null;
+        ws.isValid = true;
+        setWarpPreview({
+          srcSeg: ws.srcSeg,
+          newP1,
+          newP2,
+          curve: ws.srcSeg.curve,
+          isValid: true,
+        });
+        return;
+      }
+
+      const movedSeg = canonicalSegment(newP1, newP2, ws.srcSeg.curve, ws.srcSeg.block);
+      const duplicate = ws.baseGraph.segments.some((s) => s.id === movedSeg.id);
+      let isValid = false;
+      let candidate: DrawGraph | null = null;
+
+      if (!duplicate) {
+        const nextOpen = [...ws.baseGraph.openNodes];
+        if (ws.carryP1Open) nextOpen.push(posKey(newP1.x, newP1.y));
+        if (ws.carryP2Open) nextOpen.push(posKey(newP2.x, newP2.y));
+        candidate = sanitizeGraph({
+          ...ws.baseGraph,
+          segments: [...ws.baseGraph.segments, movedSeg],
+          openNodes: nextOpen,
+        });
+        isValid = validateGraph(candidate, mapBounds);
+      }
+
+      ws.dx = dx;
+      ws.dy = dy;
+      ws.isValid = isValid;
+      ws.candidate = isValid ? candidate : null;
+      setWarpPreview({
+        srcSeg: ws.srcSeg,
+        newP1,
+        newP2,
+        curve: ws.srcSeg.curve,
+        isValid,
+      });
+      return;
+    }
+
+    const session = drawSessionRef.current;
+    if (!session || session.pointerId !== e.pointerId || session.longPressTriggered) return;
+
+    if (!session.moved) {
+      const pxDist = Math.hypot(
+        e.clientX - session.startClient.x,
+        e.clientY - session.startClient.y
+      );
+      const moveThreshold = e.pointerType === 'mouse' ? 8 : 12;
+      if (pxDist > moveThreshold) {
+        session.moved = true;
+        clearLongPressTimer();
+
+        // Immediate grab-and-warp when dragging from the middle of an existing rail
+        if (session.middleGrabSeg) {
+          const srcSeg = session.middleGrabSeg;
+          const masks = computeNodeMasks(session.snapshot.segments);
+          const openSet = new Set(session.snapshot.openNodes);
+          const k1 = posKey(srcSeg.p1.x, srcSeg.p1.y);
+          const k2 = posKey(srcSeg.p2.x, srcSeg.p2.y);
+          // Carry open-end '*' along if this endpoint belonged solely to srcSeg
+          const p1SegCount = session.snapshot.segments.filter(
+            (s) =>
+              (s.p1.x === srcSeg.p1.x && s.p1.y === srcSeg.p1.y) ||
+              (s.p2.x === srcSeg.p1.x && s.p2.y === srcSeg.p1.y)
+          ).length;
+          const p2SegCount = session.snapshot.segments.filter(
+            (s) =>
+              (s.p1.x === srcSeg.p2.x && s.p1.y === srcSeg.p2.y) ||
+              (s.p2.x === srcSeg.p2.x && s.p2.y === srcSeg.p2.y)
+          ).length;
+
+          const baseGraph = removeSegmentById(session.snapshot, srcSeg.id);
+          drawSessionRef.current = null;
+          setDrawOverlayPos(null);
+
+          warpSessionRef.current = {
+            pointerId: e.pointerId,
+            srcSeg,
+            grabGrid: session.startGrid,
+            snapshot: session.snapshot,
+            baseGraph,
+            carryP1Open: p1SegCount === 1 && !session.snapshot.branches[k1] && openSet.has(k1) && (masks.get(k1) || 0) > 0,
+            carryP2Open: p2SegCount === 1 && !session.snapshot.branches[k2] && openSet.has(k2) && (masks.get(k2) || 0) > 0,
+            dx: 0,
+            dy: 0,
+            candidate: null,
+            isValid: true,
+          };
+
+          const dx = Math.round(coords.gx - session.startGrid.x);
+          const dy = Math.round(coords.gy - session.startGrid.y);
+          const newP1 = { x: srcSeg.p1.x + dx, y: srcSeg.p1.y + dy };
+          const newP2 = { x: srcSeg.p2.x + dx, y: srcSeg.p2.y + dy };
+          const movedSeg = canonicalSegment(newP1, newP2, srcSeg.curve, srcSeg.block);
+          const dup = dx !== 0 || dy !== 0 ? baseGraph.segments.some((s) => s.id === movedSeg.id) : false;
+          let valid = dx === 0 && dy === 0;
+          if (!dup && (dx !== 0 || dy !== 0)) {
+            const nextOpen = [...baseGraph.openNodes];
+            if (warpSessionRef.current.carryP1Open) nextOpen.push(posKey(newP1.x, newP1.y));
+            if (warpSessionRef.current.carryP2Open) nextOpen.push(posKey(newP2.x, newP2.y));
+            const cand = sanitizeGraph({
+              ...baseGraph,
+              segments: [...baseGraph.segments, movedSeg],
+              openNodes: nextOpen,
+            });
+            valid = validateGraph(cand, mapBounds);
+            warpSessionRef.current.candidate = valid ? cand : null;
+          }
+          warpSessionRef.current.dx = dx;
+          warpSessionRef.current.dy = dy;
+          warpSessionRef.current.isValid = valid;
+          setWarpPreview({ srcSeg, newP1, newP2, curve: srcSeg.curve, isValid: valid });
+          return;
+        }
+      }
+    }
+
+    if (session.middleGrabSeg && !session.moved) {
+      return;
+    }
+
+    let stepGuard = 0;
+    let updatedGraph = false;
+
+    while (stepGuard < 32) {
+      stepGuard++;
+      const dx = coords.gx - session.anchor.x;
+      const dy = coords.gy - session.anchor.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 1.5) break;
+
+      session.moved = true;
+      clearLongPressTimer();
+
+      const octant = Math.round(Math.atan2(dy, dx) / (Math.PI / 4));
+      const sx = Math.round(Math.cos(octant * (Math.PI / 4)));
+      const sy = Math.round(Math.sin(octant * (Math.PI / 4)));
+      if (sx === 0 && sy === 0) break;
+
+      const nextPos: Vector = {
+        x: session.anchor.x + 2 * sx,
+        y: session.anchor.y + 2 * sy,
+      };
+
+      // Dragging backward onto the previous anchor cancels the just-drawn step
+      const topBack = session.backStack[session.backStack.length - 1];
+      if (topBack && topBack.anchor.x === nextPos.x && topBack.anchor.y === nextPos.y) {
+        session.backStack.pop();
+        if (topBack.addedSegId) {
+          session.currentGraph = removeSegmentById(session.currentGraph, topBack.addedSegId);
+          session.didMutate = true;
+          updatedGraph = true;
+        }
+        session.anchor = { ...topBack.anchor };
+        continue;
+      }
+
+      if (
+        nextPos.x < mapBounds.minX ||
+        nextPos.x > mapBounds.maxX ||
+        nextPos.y < mapBounds.minY ||
+        nextPos.y > mapBounds.maxY
+      ) {
+        break;
+      }
+
+      const res = tryAddSegment(session.currentGraph, session.anchor, nextPos, mapBounds);
+      if (res.added) {
+        const addedSeg = canonicalSegment(session.anchor, nextPos);
+        session.backStack.push({ anchor: { ...session.anchor }, addedSegId: addedSeg.id });
+        session.currentGraph = res.next;
+        session.didMutate = true;
+        updatedGraph = true;
+        session.anchor = nextPos;
+      } else if (res.alreadyExists) {
+        session.backStack.push({ anchor: { ...session.anchor }, addedSegId: null });
+        session.anchor = nextPos;
+      } else {
+        break;
+      }
+    }
+
+    setDrawOverlayPos({ x: session.anchor.x, y: session.anchor.y });
+    if (updatedGraph) {
+      setDrawGraph(session.currentGraph);
+      setCode(graphToNVS(session.currentGraph));
+    }
   };
 
   const handlePointerEnd = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (activePointerIdRef.current !== e.pointerId) return;
-    activePointerIdRef.current = null;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size < 2) {
+      twoFingerPanRef.current = null;
     }
-    setIsDragging(false);
+
+    if (activePointerIdRef.current === e.pointerId) {
+      activePointerIdRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      setIsDragging(false);
+    }
+
+    if (eraseSessionRef.current && eraseSessionRef.current.pointerId === e.pointerId) {
+      const session = eraseSessionRef.current;
+      eraseSessionRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      if (session.didErase) {
+        pushUndoSnapshot(session.snapshot);
+      }
+      return;
+    }
+
+    if (warpSessionRef.current && warpSessionRef.current.pointerId === e.pointerId) {
+      const ws = warpSessionRef.current;
+      warpSessionRef.current = null;
+      setWarpPreview(null);
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      if (e.type === 'pointerup' && ws.isValid && ws.candidate && (ws.dx !== 0 || ws.dy !== 0)) {
+        applyNewGraph(ws.candidate, ws.snapshot);
+      }
+      return;
+    }
+
+    const session = drawSessionRef.current;
+    if (session && session.pointerId === e.pointerId) {
+      clearLongPressTimer();
+      drawSessionRef.current = null;
+      setDrawOverlayPos(null);
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+
+      if (e.type === 'pointerup' && !session.moved && !session.longPressTriggered) {
+        const coords = clientToGrid(e.clientX, e.clientY);
+        if (coords) {
+          const ep = findEndpointAt(session.currentGraph, coords.gx, coords.gy, 0.6);
+          if (ep) {
+            const next = toggleOpenEndpoint(session.currentGraph, ep);
+            applyNewGraph(next, session.snapshot);
+          } else {
+            const blockSeg = findBlockSegmentAt(session.currentGraph, coords.gx, coords.gy, 0.52);
+            if (blockSeg) {
+              const next = toggleSegmentBlockDir(session.currentGraph, blockSeg.id);
+              applyNewGraph(next, session.snapshot);
+            }
+          }
+        }
+      } else if (session.didMutate) {
+        if (graphToNVS(session.currentGraph) !== graphToNVS(session.snapshot)) {
+          pushUndoSnapshot(session.snapshot);
+        }
+      }
+    }
+  };
+
+  const handleCanvasContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (appMode !== 'draw') return;
+    e.preventDefault();
+    if (drawTool !== 'draw') return;
+    const coords = clientToGrid(e.clientX, e.clientY);
+    if (!coords) return;
+    const target = findLongPressTarget(drawGraph, coords.gx, coords.gy, mapBounds);
+    if (target) {
+      openMenuForTarget(target, { x: coords.localX, y: coords.localY });
+    }
   };
 
   const handleWheel = (e: React.WheelEvent) => {
@@ -1559,6 +2357,77 @@ export default function App() {
       <div className="bg-white border-b border-[#9e9e9e] px-6 py-2.5 flex flex-wrap items-center justify-between gap-4 shrink-0">
         <div className="flex flex-wrap items-center gap-4 text-xs">
           <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => handleSwitchAppMode(appMode === 'decode' ? 'draw' : 'decode')}
+              className={activeBtn}
+              title="クリックして「コード→図」と「図→コード」を切り替え"
+            >
+              {appMode === 'decode' ? '⇄ コード→図' : '⇄ 図→コード'}
+            </button>
+          </div>
+
+          {appMode === 'draw' && (
+            <>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => {
+                    setDrawTool('draw');
+                    setLongPressMenu(null);
+                  }}
+                  className={drawTool === 'draw' ? activeBtn : inactiveBtn}
+                >
+                  描く
+                </button>
+                <button
+                  onClick={() => {
+                    setDrawTool('move');
+                    setLongPressMenu(null);
+                  }}
+                  className={drawTool === 'move' ? activeBtn : inactiveBtn}
+                >
+                  移動
+                </button>
+                <button
+                  onClick={() => {
+                    setDrawTool('erase');
+                    setLongPressMenu(null);
+                  }}
+                  className={drawTool === 'erase' ? activeBtn : inactiveBtn}
+                >
+                  消しゴム
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={handleUndo}
+                  disabled={undoStack.length === 0}
+                  className={
+                    undoStack.length === 0
+                      ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
+                      : inactiveBtn
+                  }
+                  title="ひとつ前に戻す（最大20回）"
+                >
+                  アンドゥ ({undoStack.length}/{MAX_UNDO})
+                </button>
+                <button
+                  onClick={handleResetDraw}
+                  disabled={drawGraph.segments.length === 0}
+                  className={
+                    drawGraph.segments.length === 0
+                      ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
+                      : inactiveBtn
+                  }
+                  title="配置したレールをすべて消去"
+                >
+                  リセット
+                </button>
+              </div>
+            </>
+          )}
+
+          <div className="flex items-center gap-1.5">
             <span className="font-bold">画面サイズ:</span>
             <button
               onClick={() => {
@@ -1646,19 +2515,196 @@ export default function App() {
         {/* Canvas Panel (Grid kept unchanged) */}
         <div
           ref={containerRef}
-          className="bg-white relative overflow-hidden flex-1 touch-none"
+          className="bg-white relative overflow-hidden flex-1 touch-none select-none"
           onWheel={handleWheel}
         >
           <canvas
             ref={canvasRef}
             width={canvasSize.width}
             height={canvasSize.height}
-            className="block touch-none cursor-grab active:cursor-grabbing"
+            className={`block touch-none ${
+              appMode === 'decode' || drawTool === 'move'
+                ? 'cursor-grab active:cursor-grabbing'
+                : 'cursor-crosshair'
+            }`}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerEnd}
             onPointerCancel={handlePointerEnd}
+            onContextMenu={handleCanvasContextMenu}
           />
+
+          {/* Black-background Long-Press Menu for Curve / Branch / Parts */}
+          {appMode === 'draw' && longPressMenu && (() => {
+            const placeAbove = longPressMenu.fingerY >= Math.min(175, canvasSize.height * 0.5);
+            const left = Math.max(
+              12,
+              Math.min(Math.max(12, canvasSize.width - 300), longPressMenu.fingerX - 70)
+            );
+            const menuPosStyle: React.CSSProperties = placeAbove
+              ? {
+                  left: `${left}px`,
+                  bottom: `${Math.max(12, canvasSize.height - Math.max(12, longPressMenu.fingerY - 56))}px`,
+                }
+              : {
+                  left: `${left}px`,
+                  top: `${Math.min(Math.max(12, canvasSize.height - 72), longPressMenu.fingerY + 56)}px`,
+                };
+            return (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              onPointerUp={(e) => e.stopPropagation()}
+              style={menuPosStyle}
+              className="absolute z-50 bg-black border border-[#555555] rounded-[4px] shadow-xl p-1.5 flex flex-col gap-1.5 max-w-[290px]"
+            >
+              {longPressMenu.target.type === 'branch' && (
+                <div className="flex items-center gap-1.5">
+                  {longPressMenu.target.options.map((opt) => {
+                    const isActive =
+                      longPressMenu.target.type === 'branch' &&
+                      opt.onDir === longPressMenu.target.currentOnDir;
+                    return (
+                      <button
+                        key={opt.iconKey}
+                        type="button"
+                        onClick={() => handleSelectMenuBranch(opt.onDir)}
+                        className={`p-1 bg-black rounded-[3px] cursor-pointer transition-colors border ${
+                          isActive ? 'border-[#facc15]' : 'border-[#444444] hover:border-white'
+                        }`}
+                      >
+                        <img
+                          src={BRANCH_MENU_ICONS[opt.iconKey]}
+                          alt={opt.iconKey}
+                          className="w-12 h-12 block [image-rendering:pixelated]"
+                          draggable={false}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {longPressMenu.target.type === 'corner-curve' && (
+                <div className="flex items-center gap-1.5">
+                  {longPressMenu.target.options.map((opt) => (
+                    <button
+                      key={opt.kind}
+                      type="button"
+                      onClick={() => handleSelectMenuCurve(opt.curve)}
+                      className="p-1 bg-black rounded-[3px] cursor-pointer transition-colors border border-[#444444] hover:border-white"
+                    >
+                      <img
+                        src={CURVE_MENU_ICONS[opt.kind]}
+                        alt={opt.kind}
+                        className="w-12 h-12 block [image-rendering:pixelated]"
+                        draggable={false}
+                      />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {longPressMenu.target.type === 'segment-menu' && (
+                <>
+                  {(longPressMenu.target.curveOptions.length > 0 ||
+                    longPressMenu.target.canMakeStraight) && (
+                    <div className="flex items-center gap-1.5">
+                      {longPressMenu.target.curveOptions.map((opt) => {
+                        const isActive =
+                          longPressMenu.target.type === 'segment-menu' &&
+                          longPressMenu.target.currentKind === opt.kind;
+                        return (
+                          <button
+                            key={opt.kind}
+                            type="button"
+                            onClick={() => handleSelectMenuCurve(opt.curve)}
+                            className={`p-1 bg-black rounded-[3px] cursor-pointer transition-colors border ${
+                              isActive
+                                ? 'border-[#facc15]'
+                                : 'border-[#444444] hover:border-white'
+                            }`}
+                          >
+                            <img
+                              src={CURVE_MENU_ICONS[opt.kind]}
+                              alt={opt.kind}
+                              className="w-12 h-12 block [image-rendering:pixelated]"
+                              draggable={false}
+                            />
+                          </button>
+                        );
+                      })}
+                      {longPressMenu.target.canMakeStraight && (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectMenuCurve('straight')}
+                          title="直線レールに戻す"
+                          className="p-1 bg-black rounded-[3px] cursor-pointer transition-colors border border-[#444444] hover:border-white"
+                        >
+                          <img
+                            src={STRAIGHT_MENU_ICONS[longPressMenu.target.straightMask || 34]}
+                            alt="直線"
+                            className="w-12 h-12 block [image-rendering:pixelated]"
+                            draggable={false}
+                          />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Parts A-Z Color Swatches + Unlock '+' */}
+                  <div className="flex flex-wrap items-center gap-1">
+                    {Array.from({ length: unlockedPartCount }, (_, idx) => {
+                      const letter = String.fromCharCode(65 + idx);
+                      const previewPrefixes = Array.from(new Set([...usedPrefixes, letter]))
+                        .filter((p) => p !== 'N')
+                        .sort();
+                      const swatchColor = getBlockColor(letter, previewPrefixes);
+                      const isActive =
+                        longPressMenu.target.type === 'segment-menu' &&
+                        longPressMenu.target.currentBlock?.prefix === letter;
+                      return (
+                        <button
+                          key={letter}
+                          type="button"
+                          onClick={() => handleSelectMenuPart(letter)}
+                          style={{ backgroundColor: swatchColor }}
+                          title={`パーツ ${letter} を配置`}
+                          className={`w-8 h-8 rounded-[3px] flex items-center justify-center text-xs font-bold text-white [text-shadow:0_1px_2px_rgba(0,0,0,0.9)] cursor-pointer border-2 transition-transform ${
+                            isActive
+                              ? 'border-[#facc15] scale-105'
+                              : 'border-black/40 hover:border-white'
+                          }`}
+                        >
+                          {letter}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      disabled={unlockedPartCount >= 26}
+                      onClick={() => {
+                        if (performance.now() - longPressMenu.openedAt < 240) return;
+                        setUnlockedPartCount((prev) => Math.min(26, prev + 1));
+                      }}
+                      title={
+                        unlockedPartCount >= 26
+                          ? 'Zまで解放済みです'
+                          : `${String.fromCharCode(65 + unlockedPartCount)}を追加`
+                      }
+                      className={`w-8 h-8 rounded-[3px] flex items-center justify-center text-sm font-bold border ${
+                        unlockedPartCount >= 26
+                          ? 'bg-[#1a1a1a] text-[#555555] border-[#333333] cursor-not-allowed'
+                          : 'bg-black text-white border-[#666666] hover:border-white cursor-pointer'
+                      }`}
+                    >
+                      ＋
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+            );
+          })()}
         </div>
 
         {/* Code Editor Panel (compact ~1.5 lines) */}
@@ -1667,24 +2713,49 @@ export default function App() {
               <div className="flex flex-wrap items-baseline gap-3">
                 <h2 className="text-sm font-bold text-black">NVSコード</h2>
                 <span className="text-xs text-[#333333]">
-                  {bugRailEnabled
+                  {appMode === 'draw'
+                    ? 'なぞって直線 / レール中央ドラッグで移動 / 端点・矢印タップで反転 / 長押しで曲線・分岐・パーツ'
+                    : bugRailEnabled
                     ? '* 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復 / e,w,s,n,ne,nw,se,sw 半マス線・消去'
                     : '* 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復'}
                 </span>
               </div>
-              <button
-                onClick={() => setCode('')}
-                className={inactiveBtn}
-              >
-                クリア
-              </button>
+              {appMode === 'draw' ? (
+                <button
+                  onClick={handleCopyCode}
+                  disabled={!code}
+                  className={
+                    !code
+                      ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
+                      : inactiveBtn
+                  }
+                >
+                  {copiedCode ? 'コピー済み' : 'コピー'}
+                </button>
+              ) : (
+                <button
+                  onClick={() => setCode('')}
+                  className={inactiveBtn}
+                >
+                  クリア
+                </button>
+              )}
             </div>
             <textarea
               value={code}
-              onChange={(e) => setCode(e.target.value)}
+              onChange={(e) => {
+                if (appMode === 'decode') setCode(e.target.value);
+              }}
+              readOnly={appMode === 'draw'}
               spellCheck={false}
-              className="h-[46px] px-6 py-2 bg-white text-black font-mono text-sm resize-none focus:outline-none leading-snug overflow-y-auto"
-              placeholder="NVSコードを入力してください... (例: /(0,0)(2,0)(2,2)*)"
+              className={`h-[46px] px-6 py-2 font-mono text-sm resize-none focus:outline-none leading-snug overflow-y-auto ${
+                appMode === 'draw' ? 'bg-[#fafafa] text-black' : 'bg-white text-black'
+              }`}
+              placeholder={
+                appMode === 'draw'
+                  ? '方眼をなぞるとNVSコードが自動生成されます'
+                  : 'NVSコードを入力してください... (例: /(0,0)(2,0)(2,2)*)'
+              }
             />
           </div>
       </main>
