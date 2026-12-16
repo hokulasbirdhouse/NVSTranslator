@@ -67,7 +67,7 @@ import { CodeHighlightSpan, expandAndLocateNVS, findAnyNodeNear } from './nvsHig
 // --- Editable Header Texts ---
 
 const APP_TITLE = 'NVS翻訳ツール';
-const APP_DESCRIPTION = 'NVSコード、配線図の相互翻訳ツール。/v1.0.3';
+const APP_DESCRIPTION = 'NVSコード、配線図の相互翻訳ツール。/v1.1.0';
 
 // --- Types ---
 
