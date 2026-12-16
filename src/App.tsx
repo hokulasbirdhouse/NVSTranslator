@@ -4562,8 +4562,8 @@ export default function App() {
                 <h2 className="text-sm font-bold text-black">NVSコード</h2>
                 <span className="text-xs text-[#333333]">
                   {bugRailEnabled
-                    ? 'パーツ配置はレール長押し・分岐はY字長押し / * 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復 / e,w,s,n,ne,nw,se,sw 半マス線・消去'
-                    : 'パーツ配置はレール長押し・分岐はY字長押し / * 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復'}
+                    ? 'パーツ配置はレール長押し・分岐はY字に配置 / * 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復 / e,w,s,n,ne,nw,se,sw 半マス線・消去'
+                    : 'パーツ配置はレール長押し・分岐はY字に配置 / * 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復'}
                 </span>
               </div>
               <button
