@@ -15,7 +15,6 @@ import {
 import { BRANCH_MENU_ICONS, CURVE_MENU_ICONS, STRAIGHT_MENU_ICONS } from './menuIcons';
 import {
   BRANCH_EXTRA_ZONE_BY_MASK,
-  CLOCKWISE_DIRS,
   DrawGraph,
   DrawSegment,
   EMPTY_GRAPH,
@@ -23,15 +22,20 @@ import {
   StandalonePart,
   canonicalSegment,
   cloneGraph,
+  computeBlockTowardEndForDir,
   computeNodeMasks,
+  createStandalonePartId,
   findBlockSegmentAt,
   findEndpointAt,
   findHitSegment,
   findIncidentSegments,
   findLongPressTarget,
   findNodeNear,
+  findSnapSegmentForPart,
   findStandalonePartAt,
   getBlockColor,
+  getBlockDirection,
+  getSegmentMidpoint,
   graphToNVS,
   isStandaloneSectionText,
   parseStandaloneSection,
@@ -44,7 +48,6 @@ import {
   rotateStandalonePartDir,
   sanitizeGraph,
   setSegmentBlockPrefix,
-  setStandalonePartDir,
   setStandalonePartPrefix,
   stripBugFeaturesFromNVS,
   toggleOpenEndpoint,
@@ -56,7 +59,7 @@ import {
 // --- Editable Header Texts ---
 
 const APP_TITLE = 'NVS翻訳ツール';
-const APP_DESCRIPTION = 'NVSコード、配線図の相互翻訳ツール。/v1.0.2';
+const APP_DESCRIPTION = 'NVSコード、配線図の相互翻訳ツール。/v1.0.3';
 
 // --- Types ---
 
@@ -391,6 +394,13 @@ export default function App() {
     curve?: 'up' | 'down';
     isValid: boolean;
   } | null>(null);
+  const [partWarpPreview, setPartWarpPreview] = useState<{
+    origPos: Vector;
+    previewPos: Vector;
+    previewDir: Direction;
+    prefix?: string;
+    isValid: boolean;
+  } | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [longPressMenu, setLongPressMenu] = useState<{
     target: LongPressMenuTarget;
@@ -408,6 +418,10 @@ export default function App() {
     startClient: { x: number; y: number };
     startLocal: { x: number; y: number };
     startGrid: Vector;
+    grabbedPart:
+      | { kind: 'standalone'; part: StandalonePart }
+      | { kind: 'rail-block'; seg: DrawSegment }
+      | null;
     middleGrabSeg: DrawSegment | null;
     moved: boolean;
     longPressTriggered: boolean;
@@ -429,6 +443,19 @@ export default function App() {
     candidate: DrawGraph | null;
     isValid: boolean;
   } | null>(null);
+  const partWarpSessionRef = useRef<{
+    pointerId: number;
+    origPos: Vector;
+    origDir: Direction;
+    prefix?: string;
+    grabGrid: Vector;
+    snapshot: DrawGraph;
+    baseGraph: DrawGraph;
+    dx: number;
+    dy: number;
+    candidate: DrawGraph | null;
+    isValid: boolean;
+  } | null>(null);
   const eraseSessionRef = useRef<{
     pointerId: number;
     prevGrid: Vector;
@@ -437,6 +464,7 @@ export default function App() {
     didErase: boolean;
     erasedBlockSegIds: Set<string>;
     erasedStandaloneIds: Set<string>;
+    erasedStandalonePosKeys: Set<string>;
   } | null>(null);
 
   const isPassphraseValid = useMemo(() => {
@@ -1662,6 +1690,72 @@ export default function App() {
       drawEndpointBox(newP1.x, newP1.y);
       drawEndpointBox(newP2.x, newP2.y);
       ctx.restore();
+    } else if (appMode === 'draw' && partWarpPreview) {
+      const { origPos, previewPos, previewDir, prefix, isValid } = partWarpPreview;
+      const strokeColor = isValid ? '#facc15' : '#ef4444';
+      const fillTint = isValid ? 'rgba(250, 204, 21, 0.22)' : 'rgba(239, 68, 68, 0.22)';
+      const blockSize = (GRID_SIZE * 11 / 12) * zoom;
+      const radius = 4 * zoom;
+
+      ctx.save();
+      // Dashed white outline at original part location
+      const origLeft = offset.x + origPos.x * size - blockSize / 2;
+      const origTop = offset.y - origPos.y * size - blockSize / 2;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.lineWidth = Math.max(2, 2.5 * zoom);
+      ctx.setLineDash([5 * zoom, 3 * zoom]);
+      ctx.beginPath();
+      ctx.roundRect(origLeft, origTop, blockSize, blockSize, radius);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Destination preview part (translucent)
+      const px = offset.x + previewPos.x * size;
+      const py = offset.y - previewPos.y * size;
+      const dv = DIR_VECTORS[previewDir] || { x: 0.5, y: 0 };
+      const angle = Math.atan2(-dv.y, dv.x);
+      const previewPrefixes =
+        prefix && prefix !== 'N' && !usedPrefixes.includes(prefix)
+          ? [...usedPrefixes, prefix].sort()
+          : usedPrefixes;
+
+      ctx.save();
+      ctx.globalAlpha = 0.85;
+      ctx.translate(px, py);
+      ctx.fillStyle = getBlockColor(prefix, previewPrefixes);
+      ctx.beginPath();
+      ctx.roundRect(-blockSize / 2, -blockSize / 2, blockSize, blockSize, radius);
+      ctx.fill();
+
+      ctx.save();
+      ctx.rotate(angle);
+      const arrowLen = blockSize * 0.6;
+      ctx.fillStyle = '#facc15';
+      ctx.strokeStyle = '#000000';
+      ctx.lineWidth = 1.5 * zoom;
+      ctx.beginPath();
+      ctx.moveTo(-arrowLen / 2, -arrowLen / 4);
+      ctx.lineTo(arrowLen / 6, -arrowLen / 4);
+      ctx.lineTo(arrowLen / 6, -arrowLen / 2);
+      ctx.lineTo(arrowLen / 2, 0);
+      ctx.lineTo(arrowLen / 6, arrowLen / 2);
+      ctx.lineTo(arrowLen / 6, arrowLen / 4);
+      ctx.lineTo(-arrowLen / 2, arrowLen / 4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+      ctx.restore();
+
+      // Yellow (or Red if invalid) cell border around destination
+      const boxLeft = offset.x + (previewPos.x - 0.5) * size;
+      const boxTop = offset.y - (previewPos.y + 0.5) * size;
+      ctx.fillStyle = fillTint;
+      ctx.fillRect(boxLeft, boxTop, size, size);
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = Math.max(2.5, 3 * zoom);
+      ctx.strokeRect(boxLeft + 1.5, boxTop + 1.5, size - 3, size - 3);
+      ctx.restore();
     } else if (appMode === 'draw' && drawOverlayPos) {
       const cx = offset.x + drawOverlayPos.x * size;
       const cy = offset.y - drawOverlayPos.y * size;
@@ -1679,7 +1773,7 @@ export default function App() {
       ctx.restore();
     }
 
-  }, [paths, standaloneParts, origin, zoom, offset, usedPrefixes, mapMode, canvasSize, tilesReady, scaleLevel, bugRailEnabled, appMode, drawOverlayPos, warpPreview]);
+  }, [paths, standaloneParts, origin, zoom, offset, usedPrefixes, mapMode, canvasSize, tilesReady, scaleLevel, bugRailEnabled, appMode, drawOverlayPos, warpPreview, partWarpPreview]);
 
   // --- Drawing Mode Actions ---
 
@@ -1714,8 +1808,10 @@ export default function App() {
     setLongPressMenu(null);
     setDrawOverlayPos(null);
     setWarpPreview(null);
+    setPartWarpPreview(null);
     drawSessionRef.current = null;
     warpSessionRef.current = null;
+    partWarpSessionRef.current = null;
     eraseSessionRef.current = null;
 
     if (nextMode === 'draw') {
@@ -1793,6 +1889,7 @@ export default function App() {
     setLongPressMenu(null);
     setDrawOverlayPos(null);
     setWarpPreview(null);
+    setPartWarpPreview(null);
     const prev = undoStack[undoStack.length - 1];
     setUndoStack((s) => s.slice(0, -1));
     setDrawGraph(prev);
@@ -1804,6 +1901,7 @@ export default function App() {
     setLongPressMenu(null);
     setDrawOverlayPos(null);
     setWarpPreview(null);
+    setPartWarpPreview(null);
     if (drawGraph.segments.length > 0 || (drawGraph.standaloneParts?.length || 0) > 0) {
       pushUndoSnapshot(drawGraph);
     }
@@ -1944,20 +2042,80 @@ export default function App() {
     setLongPressMenu(null);
   };
 
-  const handleSelectMenuStandalonePartDir = (dir: Direction) => {
-    if (!longPressMenu || longPressMenu.target.type !== 'standalone-part-menu') return;
-    if (performance.now() - longPressMenu.openedAt < 240) return;
-    const next = setStandalonePartDir(drawGraph, longPressMenu.target.partId, dir);
-    applyNewGraph(next, drawGraph);
-    setLongPressMenu(null);
-  };
+  const evaluatePartWarp = (
+    baseGraph: DrawGraph,
+    origPos: Vector,
+    origDir: Direction,
+    prefix: string | undefined,
+    dx: number,
+    dy: number
+  ) => {
+    if (dx === 0 && dy === 0) {
+      return {
+        previewPos: origPos,
+        previewDir: origDir,
+        candidate: null as DrawGraph | null,
+        isValid: true,
+      };
+    }
 
-  const handleDeleteMenuStandalonePart = () => {
-    if (!longPressMenu || longPressMenu.target.type !== 'standalone-part-menu') return;
-    if (performance.now() - longPressMenu.openedAt < 240) return;
-    const next = removeStandalonePartById(drawGraph, longPressMenu.target.partId);
-    applyNewGraph(next, drawGraph);
-    setLongPressMenu(null);
+    const rawNewPos = { x: origPos.x + dx, y: origPos.y + dy };
+    const snapSeg = findSnapSegmentForPart(baseGraph, rawNewPos);
+    if (snapSeg) {
+      const towardEnd = computeBlockTowardEndForDir(snapSeg, origDir);
+      const nextBlock = { ...(prefix ? { prefix } : {}), towardEnd };
+      const nextSeg = canonicalSegment(snapSeg.p1, snapSeg.p2, snapSeg.curve, nextBlock);
+      const candidate = sanitizeGraph({
+        ...baseGraph,
+        segments: baseGraph.segments.map((s) => (s.id === snapSeg.id ? nextSeg : s)),
+      });
+      return {
+        previewPos: getSegmentMidpoint(snapSeg),
+        previewDir: getBlockDirection(nextSeg),
+        candidate,
+        isValid: true,
+      };
+    }
+
+    if (!bugRailEnabled) {
+      return {
+        previewPos: rawNewPos,
+        previewDir: origDir,
+        candidate: null as DrawGraph | null,
+        isValid: false,
+      };
+    }
+
+    const inBounds =
+      rawNewPos.x >= mapBounds.minX &&
+      rawNewPos.x <= mapBounds.maxX &&
+      rawNewPos.y >= mapBounds.minY &&
+      rawNewPos.y <= mapBounds.maxY;
+    if (!inBounds) {
+      return {
+        previewPos: rawNewPos,
+        previewDir: origDir,
+        candidate: null as DrawGraph | null,
+        isValid: false,
+      };
+    }
+
+    const newPart: StandalonePart = {
+      id: createStandalonePartId(),
+      pos: rawNewPos,
+      ...(prefix ? { prefix } : {}),
+      dir: origDir,
+    };
+    const candidate = sanitizeGraph({
+      ...baseGraph,
+      standaloneParts: [...(baseGraph.standaloneParts || []), newPart],
+    });
+    return {
+      previewPos: rawNewPos,
+      previewDir: origDir,
+      candidate,
+      isValid: true,
+    };
   };
 
   // --- Interaction ---
@@ -1970,6 +2128,7 @@ export default function App() {
       clearLongPressTimer();
       setDrawOverlayPos(null);
       setWarpPreview(null);
+      setPartWarpPreview(null);
       if (drawSessionRef.current?.didMutate) {
         pushUndoSnapshot(drawSessionRef.current.snapshot);
       }
@@ -1978,6 +2137,7 @@ export default function App() {
       }
       drawSessionRef.current = null;
       warpSessionRef.current = null;
+      partWarpSessionRef.current = null;
       eraseSessionRef.current = null;
       activePointerIdRef.current = null;
       setIsDragging(false);
@@ -2023,6 +2183,7 @@ export default function App() {
       let didErase = false;
       const erasedBlockSegIds = new Set<string>();
       const erasedStandaloneIds = new Set<string>();
+      const erasedStandalonePosKeys = new Set<string>();
 
       const standaloneHit = bugRailEnabled
         ? findStandalonePartAt(current, coords.gx, coords.gy, 0.52)
@@ -2030,6 +2191,7 @@ export default function App() {
       if (standaloneHit) {
         current = removeStandalonePartById(current, standaloneHit.id);
         erasedStandaloneIds.add(standaloneHit.id);
+        erasedStandalonePosKeys.add(posKey(standaloneHit.pos.x, standaloneHit.pos.y));
         didErase = true;
       } else {
         const blockHit = findBlockSegmentAt(current, coords.gx, coords.gy, 0.52);
@@ -2058,18 +2220,37 @@ export default function App() {
         didErase,
         erasedBlockSegIds,
         erasedStandaloneIds,
+        erasedStandalonePosKeys,
       };
       return;
     }
 
-    // drawTool === 'draw'
-    const nearNode = findNodeNear(drawGraph, coords.gx, coords.gy, 0.45);
-    const standaloneTapHit =
-      !nearNode && bugRailEnabled
-        ? findStandalonePartAt(drawGraph, coords.gx, coords.gy, 0.48)
-        : null;
+    // drawTool === 'draw' — Priority: parts (standalone / rail-mounted) > rail nodes/segments
+    const standaloneHit = bugRailEnabled
+      ? findStandalonePartAt(drawGraph, coords.gx, coords.gy, 0.52)
+      : null;
+    const blockHit = findBlockSegmentAt(drawGraph, coords.gx, coords.gy, 0.52);
+    let grabbedPart:
+      | { kind: 'standalone'; part: StandalonePart }
+      | { kind: 'rail-block'; seg: DrawSegment }
+      | null = null;
+    if (standaloneHit && blockHit) {
+      const dStandalone = Math.hypot(coords.gx - standaloneHit.pos.x, coords.gy - standaloneHit.pos.y);
+      const blockMid = getSegmentMidpoint(blockHit);
+      const dBlock = Math.hypot(coords.gx - blockMid.x, coords.gy - blockMid.y);
+      grabbedPart =
+        dStandalone <= dBlock
+          ? { kind: 'standalone', part: standaloneHit }
+          : { kind: 'rail-block', seg: blockHit };
+    } else if (standaloneHit) {
+      grabbedPart = { kind: 'standalone', part: standaloneHit };
+    } else if (blockHit) {
+      grabbedPart = { kind: 'rail-block', seg: blockHit };
+    }
+
+    const nearNode = grabbedPart ? null : findNodeNear(drawGraph, coords.gx, coords.gy, 0.45);
     const middleGrabSeg =
-      nearNode || standaloneTapHit ? null : findHitSegment(drawGraph, coords.gx, coords.gy, 0.55);
+      grabbedPart || nearNode ? null : findHitSegment(drawGraph, coords.gx, coords.gy, 0.55);
 
     const ax = Math.max(mapBounds.minX, Math.min(mapBounds.maxX, Math.round(coords.gx)));
     const ay = Math.max(mapBounds.minY, Math.min(mapBounds.maxY, Math.round(coords.gy)));
@@ -2082,6 +2263,7 @@ export default function App() {
       startClient: { x: e.clientX, y: e.clientY },
       startLocal: { x: coords.localX, y: coords.localY },
       startGrid: { x: coords.gx, y: coords.gy },
+      grabbedPart,
       middleGrabSeg,
       moved: false,
       longPressTriggered: false,
@@ -2090,7 +2272,7 @@ export default function App() {
       currentGraph: current,
       backStack: [],
     };
-    if (!middleGrabSeg) {
+    if (!grabbedPart && !middleGrabSeg) {
       setDrawOverlayPos({ x: ax, y: ay });
     }
 
@@ -2156,9 +2338,17 @@ export default function App() {
         const standaloneHit = bugRailEnabled
           ? findStandalonePartAt(session.currentGraph, sx, sy, 0.52)
           : null;
-        if (standaloneHit && !session.erasedStandaloneIds.has(standaloneHit.id)) {
+        const standalonePosKey = standaloneHit
+          ? posKey(standaloneHit.pos.x, standaloneHit.pos.y)
+          : '';
+        if (
+          standaloneHit &&
+          !session.erasedStandaloneIds.has(standaloneHit.id) &&
+          !session.erasedStandalonePosKeys.has(standalonePosKey)
+        ) {
           session.currentGraph = removeStandalonePartById(session.currentGraph, standaloneHit.id);
           session.erasedStandaloneIds.add(standaloneHit.id);
+          session.erasedStandalonePosKeys.add(standalonePosKey);
           session.didErase = true;
           changed = true;
         } else {
@@ -2183,6 +2373,26 @@ export default function App() {
         setDrawGraph(session.currentGraph);
         setCode(graphToNVS(session.currentGraph));
       }
+      return;
+    }
+
+    // Active part warp drag (standalone or rail-mounted)
+    if (partWarpSessionRef.current && partWarpSessionRef.current.pointerId === e.pointerId) {
+      const ws = partWarpSessionRef.current;
+      const dx = Math.round(coords.gx - ws.grabGrid.x);
+      const dy = Math.round(coords.gy - ws.grabGrid.y);
+      const evaluated = evaluatePartWarp(ws.baseGraph, ws.origPos, ws.origDir, ws.prefix, dx, dy);
+      ws.dx = dx;
+      ws.dy = dy;
+      ws.candidate = evaluated.candidate;
+      ws.isValid = evaluated.isValid;
+      setPartWarpPreview({
+        origPos: ws.origPos,
+        previewPos: evaluated.previewPos,
+        previewDir: evaluated.previewDir,
+        prefix: ws.prefix,
+        isValid: evaluated.isValid,
+      });
       return;
     }
 
@@ -2257,6 +2467,52 @@ export default function App() {
         session.moved = true;
         clearLongPressTimer();
 
+        // Immediate grab-and-warp when dragging a part (standalone or rail-mounted)
+        if (session.grabbedPart) {
+          const gp = session.grabbedPart;
+          const origPos =
+            gp.kind === 'standalone'
+              ? { x: gp.part.pos.x, y: gp.part.pos.y }
+              : getSegmentMidpoint(gp.seg);
+          const origDir =
+            gp.kind === 'standalone' ? gp.part.dir : getBlockDirection(gp.seg);
+          const prefix =
+            gp.kind === 'standalone' ? gp.part.prefix : gp.seg.block?.prefix;
+          const baseGraph =
+            gp.kind === 'standalone'
+              ? removeStandalonePartById(session.snapshot, gp.part.id)
+              : removeSegmentBlock(session.snapshot, gp.seg.id);
+
+          drawSessionRef.current = null;
+          setDrawOverlayPos(null);
+
+          const dx = Math.round(coords.gx - session.startGrid.x);
+          const dy = Math.round(coords.gy - session.startGrid.y);
+          const evaluated = evaluatePartWarp(baseGraph, origPos, origDir, prefix, dx, dy);
+
+          partWarpSessionRef.current = {
+            pointerId: e.pointerId,
+            origPos,
+            origDir,
+            prefix,
+            grabGrid: session.startGrid,
+            snapshot: session.snapshot,
+            baseGraph,
+            dx,
+            dy,
+            candidate: evaluated.candidate,
+            isValid: evaluated.isValid,
+          };
+          setPartWarpPreview({
+            origPos,
+            previewPos: evaluated.previewPos,
+            previewDir: evaluated.previewDir,
+            prefix,
+            isValid: evaluated.isValid,
+          });
+          return;
+        }
+
         // Immediate grab-and-warp when dragging from the middle of an existing rail
         if (session.middleGrabSeg) {
           const srcSeg = session.middleGrabSeg;
@@ -2326,7 +2582,7 @@ export default function App() {
       }
     }
 
-    if (session.middleGrabSeg && !session.moved) {
+    if ((session.grabbedPart || session.middleGrabSeg) && !session.moved) {
       return;
     }
 
@@ -2458,6 +2714,19 @@ export default function App() {
       return;
     }
 
+    if (partWarpSessionRef.current && partWarpSessionRef.current.pointerId === e.pointerId) {
+      const ws = partWarpSessionRef.current;
+      partWarpSessionRef.current = null;
+      setPartWarpPreview(null);
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      if (e.type === 'pointerup' && ws.isValid && ws.candidate && (ws.dx !== 0 || ws.dy !== 0)) {
+        applyNewGraph(ws.candidate, ws.snapshot);
+      }
+      return;
+    }
+
     if (warpSessionRef.current && warpSessionRef.current.pointerId === e.pointerId) {
       const ws = warpSessionRef.current;
       warpSessionRef.current = null;
@@ -2481,25 +2750,25 @@ export default function App() {
       }
 
       if (e.type === 'pointerup' && !session.moved && !session.longPressTriggered) {
-        const coords = clientToGrid(e.clientX, e.clientY);
-        if (coords) {
-          const standaloneHit = bugRailEnabled
-            ? findStandalonePartAt(session.currentGraph, coords.gx, coords.gy, 0.48)
-            : null;
-          if (standaloneHit) {
-            const next = rotateStandalonePartDir(session.currentGraph, standaloneHit.id);
-            applyNewGraph(next, session.snapshot);
-          } else {
+        if (session.grabbedPart?.kind === 'standalone') {
+          const next = rotateStandalonePartDir(
+            session.currentGraph,
+            session.grabbedPart.part.id
+          );
+          applyNewGraph(next, session.snapshot);
+        } else if (session.grabbedPart?.kind === 'rail-block') {
+          const next = toggleSegmentBlockDir(
+            session.currentGraph,
+            session.grabbedPart.seg.id
+          );
+          applyNewGraph(next, session.snapshot);
+        } else {
+          const coords = clientToGrid(e.clientX, e.clientY);
+          if (coords) {
             const ep = findEndpointAt(session.currentGraph, coords.gx, coords.gy, 0.6);
             if (ep) {
               const next = toggleOpenEndpoint(session.currentGraph, ep);
               applyNewGraph(next, session.snapshot);
-            } else {
-              const blockSeg = findBlockSegmentAt(session.currentGraph, coords.gx, coords.gy, 0.52);
-              if (blockSeg) {
-                const next = toggleSegmentBlockDir(session.currentGraph, blockSeg.id);
-                applyNewGraph(next, session.snapshot);
-              }
             }
           }
         }
@@ -2961,99 +3230,54 @@ export default function App() {
               )}
 
               {longPressMenu.target.type === 'standalone-part-menu' && (
-                <>
-                  {/* 8-direction buttons */}
-                  <div className="flex items-center gap-1 flex-wrap">
-                    {CLOCKWISE_DIRS.map((dir) => {
-                      const arrows: Record<Direction, string> = {
-                        n: '↑',
-                        ne: '↗',
-                        e: '→',
-                        se: '↘',
-                        s: '↓',
-                        sw: '↙',
-                        w: '←',
-                        nw: '↖',
-                      };
-                      const isActive =
-                        longPressMenu.target.type === 'standalone-part-menu' &&
-                        longPressMenu.target.currentDir === dir;
-                      return (
-                        <button
-                          key={dir}
-                          type="button"
-                          onClick={() => handleSelectMenuStandalonePartDir(dir)}
-                          title={`向き: ${dir}`}
-                          className={`w-8 h-8 rounded-[3px] flex items-center justify-center text-sm font-bold cursor-pointer border-2 transition-transform ${
-                            isActive
-                              ? 'bg-[#2a2a2a] text-[#facc15] border-[#facc15] scale-105'
-                              : 'bg-[#1a1a1a] text-white border-[#444444] hover:border-white'
-                          }`}
-                        >
-                          {arrows[dir]}
-                        </button>
-                      );
-                    })}
-                    <button
-                      type="button"
-                      onClick={handleDeleteMenuStandalonePart}
-                      title="パーツを削除"
-                      className="px-2 h-8 rounded-[3px] flex items-center justify-center text-xs font-bold bg-[#3a1212] text-red-200 border border-red-700 hover:border-white cursor-pointer"
-                    >
-                      削除
-                    </button>
-                  </div>
-
-                  {/* Parts A-Z Color Swatches + Unlock '+' */}
-                  <div className="flex flex-wrap items-center gap-1">
-                    {Array.from({ length: unlockedPartCount }, (_, idx) => {
-                      const letter = String.fromCharCode(65 + idx);
-                      const previewPrefixes = Array.from(new Set([...usedPrefixes, letter]))
-                        .filter((p) => p !== 'N')
-                        .sort();
-                      const swatchColor = getBlockColor(letter, previewPrefixes);
-                      const isActive =
-                        longPressMenu.target.type === 'standalone-part-menu' &&
-                        longPressMenu.target.currentPrefix === letter;
-                      return (
-                        <button
-                          key={letter}
-                          type="button"
-                          onClick={() => handleSelectMenuStandalonePartPrefix(letter)}
-                          style={{ backgroundColor: swatchColor }}
-                          title={`パーツ ${letter} に変更`}
-                          className={`w-8 h-8 rounded-[3px] flex items-center justify-center text-xs font-bold text-white [text-shadow:0_1px_2px_rgba(0,0,0,0.9)] cursor-pointer border-2 transition-transform ${
-                            isActive
-                              ? 'border-[#facc15] scale-105'
-                              : 'border-black/40 hover:border-white'
-                          }`}
-                        >
-                          {letter}
-                        </button>
-                      );
-                    })}
-                    <button
-                      type="button"
-                      disabled={unlockedPartCount >= 26}
-                      onClick={() => {
-                        if (performance.now() - longPressMenu.openedAt < 240) return;
-                        setUnlockedPartCount((prev) => Math.min(26, prev + 1));
-                      }}
-                      title={
-                        unlockedPartCount >= 26
-                          ? 'Zまで解放済みです'
-                          : `${String.fromCharCode(65 + unlockedPartCount)}を追加`
-                      }
-                      className={`w-8 h-8 rounded-[3px] flex items-center justify-center text-sm font-bold border ${
-                        unlockedPartCount >= 26
-                          ? 'bg-[#1a1a1a] text-[#555555] border-[#333333] cursor-not-allowed'
-                          : 'bg-black text-white border-[#666666] hover:border-white cursor-pointer'
-                      }`}
-                    >
-                      ＋
-                    </button>
-                  </div>
-                </>
+                <div className="flex flex-wrap items-center gap-1">
+                  {Array.from({ length: unlockedPartCount }, (_, idx) => {
+                    const letter = String.fromCharCode(65 + idx);
+                    const previewPrefixes = Array.from(new Set([...usedPrefixes, letter]))
+                      .filter((p) => p !== 'N')
+                      .sort();
+                    const swatchColor = getBlockColor(letter, previewPrefixes);
+                    const isActive =
+                      longPressMenu.target.type === 'standalone-part-menu' &&
+                      longPressMenu.target.currentPrefix === letter;
+                    return (
+                      <button
+                        key={letter}
+                        type="button"
+                        onClick={() => handleSelectMenuStandalonePartPrefix(letter)}
+                        style={{ backgroundColor: swatchColor }}
+                        title={`パーツ ${letter} に変更`}
+                        className={`w-8 h-8 rounded-[3px] flex items-center justify-center text-xs font-bold text-white [text-shadow:0_1px_2px_rgba(0,0,0,0.9)] cursor-pointer border-2 transition-transform ${
+                          isActive
+                            ? 'border-[#facc15] scale-105'
+                            : 'border-black/40 hover:border-white'
+                        }`}
+                      >
+                        {letter}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    disabled={unlockedPartCount >= 26}
+                    onClick={() => {
+                      if (performance.now() - longPressMenu.openedAt < 240) return;
+                      setUnlockedPartCount((prev) => Math.min(26, prev + 1));
+                    }}
+                    title={
+                      unlockedPartCount >= 26
+                        ? 'Zまで解放済みです'
+                        : `${String.fromCharCode(65 + unlockedPartCount)}を追加`
+                    }
+                    className={`w-8 h-8 rounded-[3px] flex items-center justify-center text-sm font-bold border ${
+                      unlockedPartCount >= 26
+                        ? 'bg-[#1a1a1a] text-[#555555] border-[#333333] cursor-not-allowed'
+                        : 'bg-black text-white border-[#666666] hover:border-white cursor-pointer'
+                    }`}
+                  >
+                    ＋
+                  </button>
+                </div>
               )}
             </div>
             );

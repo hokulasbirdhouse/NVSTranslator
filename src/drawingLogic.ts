@@ -106,6 +106,23 @@ const DIR_BITS: Record<Direction, number> = {
   nw: 128,
 };
 
+const DIR_UNIT_VECTORS: Record<Direction, Vector> = {
+  e: { x: 1, y: 0 },
+  w: { x: -1, y: 0 },
+  n: { x: 0, y: 1 },
+  s: { x: 0, y: -1 },
+  ne: { x: 1, y: 1 },
+  nw: { x: -1, y: 1 },
+  se: { x: 1, y: -1 },
+  sw: { x: -1, y: -1 },
+};
+
+let standaloneIdCounter = 0;
+export function createStandalonePartId(): string {
+  standaloneIdCounter += 1;
+  return `sp_${standaloneIdCounter}`;
+}
+
 const BIT_ORDER = [1, 2, 4, 8, 16, 32, 64, 128];
 
 const BRANCH_OPTIONS_BY_MASK: Record<number, BranchMenuOption[]> = {
@@ -357,7 +374,7 @@ export function computeNodeMasks(segments: DrawSegment[]): Map<string, number> {
   return masks;
 }
 
-function isBranchDiagonalLeg(
+export function isBranchDiagonalLeg(
   seg: DrawSegment,
   branches: Record<string, Direction>,
   masks: Map<string, number>
@@ -413,11 +430,16 @@ export function sanitizeGraph(graph: DrawGraph): DrawGraph {
     }
   }
 
-  const partMap = new Map<string, StandalonePart>();
+  const seenPartIds = new Set<string>();
+  const standaloneParts: StandalonePart[] = [];
   for (const part of graph.standaloneParts || []) {
-    const pk = posKey(part.pos.x, part.pos.y);
-    partMap.set(pk, {
-      id: pk,
+    let id = part.id;
+    if (!id || seenPartIds.has(id)) {
+      id = createStandalonePartId();
+    }
+    seenPartIds.add(id);
+    standaloneParts.push({
+      id,
       pos: { x: part.pos.x, y: part.pos.y },
       ...(part.prefix ? { prefix: part.prefix } : {}),
       dir: part.dir,
@@ -428,7 +450,7 @@ export function sanitizeGraph(graph: DrawGraph): DrawGraph {
     segments,
     openNodes: Array.from(openSet).sort(),
     branches,
-    standaloneParts: Array.from(partMap.values()),
+    standaloneParts,
   };
 }
 
@@ -1205,12 +1227,58 @@ export function findStandalonePartAt(
   let bestDist = maxDist;
   for (const part of graph.standaloneParts || []) {
     const d = Math.hypot(gx - part.pos.x, gy - part.pos.y);
-    if (d < bestDist) {
+    if (d <= bestDist) {
       bestDist = d;
       bestPart = part;
     }
   }
   return bestPart;
+}
+
+export function findSnapSegmentForPart(
+  graph: DrawGraph,
+  pos: Vector
+): DrawSegment | null {
+  const masks = computeNodeMasks(graph.segments);
+  let bestSeg: DrawSegment | null = null;
+  let bestMidDist = Infinity;
+  let bestSegDist = Infinity;
+
+  for (const seg of graph.segments) {
+    if (isBranchDiagonalLeg(seg, graph.branches, masks)) continue;
+    const mid = getSegmentMidpoint(seg);
+    if (Math.abs(pos.x - mid.x) > 0.5 || Math.abs(pos.y - mid.y) > 0.5) continue;
+    const midDist = Math.hypot(pos.x - mid.x, pos.y - mid.y);
+    const segDist = distToCurveSegment(pos.x, pos.y, seg);
+    if (
+      segDist < bestSegDist - 1e-6 ||
+      (Math.abs(segDist - bestSegDist) <= 1e-6 && midDist <= bestMidDist)
+    ) {
+      bestSeg = seg;
+      bestMidDist = midDist;
+      bestSegDist = segDist;
+    }
+  }
+
+  return bestSeg;
+}
+
+export function computeBlockTowardEndForDir(
+  seg: DrawSegment,
+  dir: Direction
+): 'p1' | 'p2' {
+  const dv = DIR_UNIT_VECTORS[dir];
+  const segDx = seg.p2.x - seg.p1.x;
+  const segDy = seg.p2.y - seg.p1.y;
+  const dot = dv.x * segDx + dv.y * segDy;
+  return dot < 0 ? 'p1' : 'p2';
+}
+
+export function getBlockDirection(seg: DrawSegment): Direction {
+  if (!seg.block) return 'e';
+  const from = seg.block.towardEnd === 'p2' ? seg.p1 : seg.p2;
+  const to = seg.block.towardEnd === 'p2' ? seg.p2 : seg.p1;
+  return vecToDir(to.x - from.x, to.y - from.y) || 'e';
 }
 
 export function removeSegmentById(
@@ -1224,15 +1292,12 @@ export function removeSegmentById(
   let nextStandalone = graph.standaloneParts || [];
   if (removed && removed.block) {
     const mid = getSegmentMidpoint(removed);
-    const partPos = { x: Math.round(mid.x), y: Math.round(mid.y) };
-    const from = removed.block.towardEnd === 'p2' ? removed.p1 : removed.p2;
-    const to = removed.block.towardEnd === 'p2' ? removed.p2 : removed.p1;
-    const dir = vecToDir(to.x - from.x, to.y - from.y) || 'e';
-    const pk = posKey(partPos.x, partPos.y);
+    const partPos = { x: mid.x, y: mid.y };
+    const dir = getBlockDirection(removed);
     nextStandalone = [
-      ...nextStandalone.filter((p) => p.id !== pk),
+      ...nextStandalone,
       {
-        id: pk,
+        id: createStandalonePartId(),
         pos: partPos,
         ...(removed.block.prefix ? { prefix: removed.block.prefix } : {}),
         dir,
@@ -1342,6 +1407,19 @@ export function findLongPressTarget(
 ): LongPressMenuTarget | null {
   const { bugRailEnabled = false } = options;
   const masks = computeNodeMasks(graph.segments);
+
+  if (bugRailEnabled) {
+    const hitPart = findStandalonePartAt(graph, gx, gy, 0.52);
+    if (hitPart) {
+      return {
+        type: 'standalone-part-menu',
+        pos: hitPart.pos,
+        partId: hitPart.id,
+        currentPrefix: hitPart.prefix,
+        currentDir: hitPart.dir,
+      };
+    }
+  }
 
   // 1. Check Branch Nodes (radius 0.85 covers the full switch icon)
   let bestBranchKey: string | null = null;
@@ -1526,19 +1604,6 @@ export function findLongPressTarget(
     };
   }
 
-  if (bugRailEnabled) {
-    const hitPart = findStandalonePartAt(graph, gx, gy, 0.52);
-    if (hitPart) {
-      return {
-        type: 'standalone-part-menu',
-        pos: hitPart.pos,
-        partId: hitPart.id,
-        currentPrefix: hitPart.prefix,
-        currentDir: hitPart.dir,
-      };
-    }
-  }
-
   return null;
 }
 
@@ -1619,27 +1684,26 @@ export function resolveSpriteSignature(raw: string): boolean {
 }
 
 const STANDALONE_LIST_RE =
-  /^(\(-?\d+,-?\d+\)[A-Z]?(?:ne|nw|se|sw|[ewsn]))(,\(-?\d+,-?\d+\)[A-Z]?(?:ne|nw|se|sw|[ewsn]))*$/;
+  /^(\(-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?\)[A-Z]?(?:ne|nw|se|sw|[ewsn]))(,\(-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?\)[A-Z]?(?:ne|nw|se|sw|[ewsn]))*$/;
 
 export function parseStandaloneSection(section: string): StandalonePart[] {
   const clean = section.replace(/\s+/g, '');
   if (!clean) return [];
   const entries = clean.split(/,(?=\()/).filter(Boolean);
-  const map = new Map<string, StandalonePart>();
+  const parts: StandalonePart[] = [];
   for (const entry of entries) {
-    const m = entry.match(/^\((-?\d+),(-?\d+)\)([A-Z])?(ne|nw|se|sw|[ewsn])$/);
+    const m = entry.match(/^\((-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\)([A-Z])?(ne|nw|se|sw|[ewsn])$/);
     if (!m) continue;
-    const x = parseInt(m[1], 10);
-    const y = parseInt(m[2], 10);
-    const pk = posKey(x, y);
-    map.set(pk, {
-      id: pk,
+    const x = parseFloat(m[1]);
+    const y = parseFloat(m[2]);
+    parts.push({
+      id: createStandalonePartId(),
       pos: { x, y },
       ...(m[3] ? { prefix: m[3] } : {}),
       dir: m[4] as Direction,
     });
   }
-  return Array.from(map.values());
+  return parts;
 }
 
 export function isStandaloneSectionText(section: string, allowPrefixlessSingle: boolean): boolean {
@@ -1647,7 +1711,7 @@ export function isStandaloneSectionText(section: string, allowPrefixlessSingle: 
   if (!clean) return false;
   if (!STANDALONE_LIST_RE.test(clean)) return false;
   if (clean.includes(',(')) return true;
-  if (/^\(-?\d+,-?\d+\)[A-Z](?:ne|nw|se|sw|[ewsn])$/.test(clean)) return true;
+  if (/^\(-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?\)[A-Z](?:ne|nw|se|sw|[ewsn])$/.test(clean)) return true;
   return allowPrefixlessSingle;
 }
 
