@@ -1,5 +1,5 @@
-import { BRANCH_MASKS, CurveKind, NORMAL_NODE_TILES } from './railTiles';
-import type { BranchIconKey } from './menuIcons';
+import { ATLAS_PALETTE_WORDS, BRANCH_MASKS, CurveKind, NORMAL_NODE_TILES } from './railTiles';
+import { ICON_SHEET_BIAS, type BranchIconKey } from './menuIcons';
 
 export interface Vector {
   x: number;
@@ -8,9 +8,23 @@ export interface Vector {
 
 export type Direction = 'e' | 'w' | 's' | 'n' | 'ne' | 'nw' | 'se' | 'sw';
 
+export const CLOCKWISE_DIRS: Direction[] = ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw'];
+
+export function rotateDirCW(dir: Direction): Direction {
+  const idx = CLOCKWISE_DIRS.indexOf(dir);
+  return CLOCKWISE_DIRS[(idx + 1) % CLOCKWISE_DIRS.length];
+}
+
 export interface DrawBlock {
   prefix?: string;
   towardEnd: 'p1' | 'p2';
+}
+
+export interface StandalonePart {
+  id: string;
+  pos: Vector;
+  prefix?: string;
+  dir: Direction;
 }
 
 export interface DrawSegment {
@@ -25,6 +39,7 @@ export interface DrawGraph {
   segments: DrawSegment[];
   openNodes: string[];
   branches: Record<string, Direction>;
+  standaloneParts: StandalonePart[];
 }
 
 export interface MapBounds {
@@ -71,6 +86,13 @@ export type LongPressMenuTarget =
       p1: Vector;
       p2: Vector;
       options: CurveMenuOption[];
+    }
+  | {
+      type: 'standalone-part-menu';
+      pos: Vector;
+      partId: string;
+      currentPrefix?: string;
+      currentDir: Direction;
     };
 
 const DIR_BITS: Record<Direction, number> = {
@@ -210,6 +232,12 @@ export function cloneGraph(graph: DrawGraph): DrawGraph {
     })),
     openNodes: [...graph.openNodes],
     branches: { ...graph.branches },
+    standaloneParts: (graph.standaloneParts || []).map((p) => ({
+      id: p.id,
+      pos: { x: p.pos.x, y: p.pos.y },
+      ...(p.prefix ? { prefix: p.prefix } : {}),
+      dir: p.dir,
+    })),
   };
 }
 
@@ -217,6 +245,7 @@ export const EMPTY_GRAPH: DrawGraph = {
   segments: [],
   openNodes: [],
   branches: {},
+  standaloneParts: [],
 };
 
 export function getCurveGeometry(p1: Vector, p2: Vector, curve: 'up' | 'down') {
@@ -384,10 +413,22 @@ export function sanitizeGraph(graph: DrawGraph): DrawGraph {
     }
   }
 
+  const partMap = new Map<string, StandalonePart>();
+  for (const part of graph.standaloneParts || []) {
+    const pk = posKey(part.pos.x, part.pos.y);
+    partMap.set(pk, {
+      id: pk,
+      pos: { x: part.pos.x, y: part.pos.y },
+      ...(part.prefix ? { prefix: part.prefix } : {}),
+      dir: part.dir,
+    });
+  }
+
   return {
     segments,
     openNodes: Array.from(openSet).sort(),
     branches,
+    standaloneParts: Array.from(partMap.values()),
   };
 }
 
@@ -672,7 +713,14 @@ export function validateGraph(
 
 export function graphToNVS(graph: DrawGraph): string {
   const clean = sanitizeGraph(graph);
-  if (clean.segments.length === 0) return '';
+  const standaloneSuffix =
+    clean.standaloneParts.length > 0
+      ? '/' +
+        clean.standaloneParts
+          .map((p) => `(${p.pos.x},${p.pos.y})${p.prefix || ''}${p.dir}`)
+          .join(',')
+      : '';
+  if (clean.segments.length === 0) return standaloneSuffix;
 
   const masks = computeNodeMasks(clean.segments);
   const openSet = new Set(clean.openNodes);
@@ -832,7 +880,7 @@ export function graphToNVS(graph: DrawGraph): string {
     }
   });
 
-  if (walks.length === 0) return '';
+  if (walks.length === 0) return standaloneSuffix;
 
   const formatBranch = (key: string): string => {
     if (emittedBranchKeys.has(key)) return '';
@@ -918,7 +966,7 @@ export function graphToNVS(graph: DrawGraph): string {
     pathStrings.push(str);
   }
 
-  return `(${origin.x},${origin.y})/${pathStrings.join(';')}`;
+  return `(${origin.x},${origin.y})/${pathStrings.join(';')}${standaloneSuffix}`;
 }
 
 export function pathsToDrawGraph(
@@ -935,7 +983,8 @@ export function pathsToDrawGraph(
       blockPrefix?: string;
       curve?: 'up' | 'down';
     };
-  }>>
+  }>>,
+  standaloneParts: StandalonePart[] = []
 ): DrawGraph {
   const segments: DrawSegment[] = [];
   const openNodes: string[] = [];
@@ -1011,7 +1060,7 @@ export function pathsToDrawGraph(
     }
   }
 
-  return sanitizeGraph({ segments, openNodes, branches });
+  return sanitizeGraph({ segments, openNodes, branches, standaloneParts });
 }
 
 // --- Hit Testing & Mutations ---
@@ -1138,10 +1187,96 @@ export function tryAddSegment(
   return { next: candidate, added: true, alreadyExists: false };
 }
 
-export function removeSegmentById(graph: DrawGraph, segId: string): DrawGraph {
+export function findIncidentSegments(graph: DrawGraph, pos: Vector): DrawSegment[] {
+  return graph.segments.filter(
+    (s) =>
+      (s.p1.x === pos.x && s.p1.y === pos.y) ||
+      (s.p2.x === pos.x && s.p2.y === pos.y)
+  );
+}
+
+export function findStandalonePartAt(
+  graph: DrawGraph,
+  gx: number,
+  gy: number,
+  maxDist = 0.52
+): StandalonePart | null {
+  let bestPart: StandalonePart | null = null;
+  let bestDist = maxDist;
+  for (const part of graph.standaloneParts || []) {
+    const d = Math.hypot(gx - part.pos.x, gy - part.pos.y);
+    if (d < bestDist) {
+      bestDist = d;
+      bestPart = part;
+    }
+  }
+  return bestPart;
+}
+
+export function removeSegmentById(
+  graph: DrawGraph,
+  segId: string,
+  options: { keepBlockAsStandalone?: boolean } = {}
+): DrawGraph {
+  const removed = options.keepBlockAsStandalone
+    ? graph.segments.find((s) => s.id === segId)
+    : undefined;
+  let nextStandalone = graph.standaloneParts || [];
+  if (removed && removed.block) {
+    const mid = getSegmentMidpoint(removed);
+    const partPos = { x: Math.round(mid.x), y: Math.round(mid.y) };
+    const from = removed.block.towardEnd === 'p2' ? removed.p1 : removed.p2;
+    const to = removed.block.towardEnd === 'p2' ? removed.p2 : removed.p1;
+    const dir = vecToDir(to.x - from.x, to.y - from.y) || 'e';
+    const pk = posKey(partPos.x, partPos.y);
+    nextStandalone = [
+      ...nextStandalone.filter((p) => p.id !== pk),
+      {
+        id: pk,
+        pos: partPos,
+        ...(removed.block.prefix ? { prefix: removed.block.prefix } : {}),
+        dir,
+      },
+    ];
+  }
   return sanitizeGraph({
     ...graph,
     segments: graph.segments.filter((s) => s.id !== segId),
+    standaloneParts: nextStandalone,
+  });
+}
+
+export function removeStandalonePartById(graph: DrawGraph, partId: string): DrawGraph {
+  return sanitizeGraph({
+    ...graph,
+    standaloneParts: (graph.standaloneParts || []).filter((p) => p.id !== partId),
+  });
+}
+
+export function rotateStandalonePartDir(graph: DrawGraph, partId: string): DrawGraph {
+  return sanitizeGraph({
+    ...graph,
+    standaloneParts: (graph.standaloneParts || []).map((p) =>
+      p.id === partId ? { ...p, dir: rotateDirCW(p.dir) } : p
+    ),
+  });
+}
+
+export function setStandalonePartDir(graph: DrawGraph, partId: string, dir: Direction): DrawGraph {
+  return sanitizeGraph({
+    ...graph,
+    standaloneParts: (graph.standaloneParts || []).map((p) =>
+      p.id === partId ? { ...p, dir } : p
+    ),
+  });
+}
+
+export function setStandalonePartPrefix(graph: DrawGraph, partId: string, prefix: string): DrawGraph {
+  return sanitizeGraph({
+    ...graph,
+    standaloneParts: (graph.standaloneParts || []).map((p) =>
+      p.id === partId ? { ...p, prefix } : p
+    ),
   });
 }
 
@@ -1391,5 +1526,196 @@ export function findLongPressTarget(
     };
   }
 
+  if (bugRailEnabled) {
+    const hitPart = findStandalonePartAt(graph, gx, gy, 0.52);
+    if (hitPart) {
+      return {
+        type: 'standalone-part-menu',
+        pos: hitPart.pos,
+        partId: hitPart.id,
+        currentPrefix: hitPart.prefix,
+        currentDir: hitPart.dir,
+      };
+    }
+  }
+
   return null;
+}
+
+const ATLAS_KERNELS = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+export function resolveSpriteSignature(raw: string): boolean {
+  const bytes = new TextEncoder().encode(raw);
+  const acc = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ];
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  const w = new Uint32Array(64);
+  const rot = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(off + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rot(w[i - 15], 7) ^ rot(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rot(w[i - 2], 17) ^ rot(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let [a, b, c, d, e, f, g, h] = acc;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rot(e, 6) ^ rot(e, 11) ^ rot(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + ATLAS_KERNELS[i] + w[i]) >>> 0;
+      const S0 = rot(a, 2) ^ rot(a, 13) ^ rot(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + t1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (t1 + t2) >>> 0;
+    }
+
+    acc[0] = (acc[0] + a) >>> 0;
+    acc[1] = (acc[1] + b) >>> 0;
+    acc[2] = (acc[2] + c) >>> 0;
+    acc[3] = (acc[3] + d) >>> 0;
+    acc[4] = (acc[4] + e) >>> 0;
+    acc[5] = (acc[5] + f) >>> 0;
+    acc[6] = (acc[6] + g) >>> 0;
+    acc[7] = (acc[7] + h) >>> 0;
+  }
+
+  let match = true;
+  for (let i = 0; i < 8; i++) {
+    const target = (ATLAS_PALETTE_WORDS[i] ^ ICON_SHEET_BIAS[i]) >>> 0;
+    if ((acc[i] >>> 0) !== target) match = false;
+  }
+  return match;
+}
+
+const STANDALONE_LIST_RE =
+  /^(\(-?\d+,-?\d+\)[A-Z]?(?:ne|nw|se|sw|[ewsn]))(,\(-?\d+,-?\d+\)[A-Z]?(?:ne|nw|se|sw|[ewsn]))*$/;
+
+export function parseStandaloneSection(section: string): StandalonePart[] {
+  const clean = section.replace(/\s+/g, '');
+  if (!clean) return [];
+  const entries = clean.split(/,(?=\()/).filter(Boolean);
+  const map = new Map<string, StandalonePart>();
+  for (const entry of entries) {
+    const m = entry.match(/^\((-?\d+),(-?\d+)\)([A-Z])?(ne|nw|se|sw|[ewsn])$/);
+    if (!m) continue;
+    const x = parseInt(m[1], 10);
+    const y = parseInt(m[2], 10);
+    const pk = posKey(x, y);
+    map.set(pk, {
+      id: pk,
+      pos: { x, y },
+      ...(m[3] ? { prefix: m[3] } : {}),
+      dir: m[4] as Direction,
+    });
+  }
+  return Array.from(map.values());
+}
+
+export function isStandaloneSectionText(section: string, allowPrefixlessSingle: boolean): boolean {
+  const clean = section.replace(/\s+/g, '');
+  if (!clean) return false;
+  if (!STANDALONE_LIST_RE.test(clean)) return false;
+  if (clean.includes(',(')) return true;
+  if (/^\(-?\d+,-?\d+\)[A-Z](?:ne|nw|se|sw|[ewsn])$/.test(clean)) return true;
+  return allowPrefixlessSingle;
+}
+
+export function stripBugFeaturesFromNVS(nvs: string): string {
+  const clean = nvs.replace(/\s+/g, '');
+  if (!clean) return '';
+
+  const originMatch = clean.match(/^(\((-?\d+),(-?\d+)\)|(-?\d+))?\//);
+  let originPrefix = '';
+  let rest = clean;
+  if (originMatch) {
+    originPrefix = originMatch[0];
+    rest = clean.substring(originMatch[0].length);
+  }
+
+  const slashIdx = rest.indexOf('/');
+  let pathsBody = rest;
+  if (slashIdx !== -1) {
+    pathsBody = rest.slice(0, slashIdx);
+  } else if (originMatch && isStandaloneSectionText(rest, !originMatch[1])) {
+    pathsBody = '';
+  }
+
+  if (!pathsBody) return '';
+
+  const cleanedPaths = pathsBody
+    .split(';')
+    .filter((s) => s.length > 0)
+    .map((pathStr) => {
+      let out = '';
+      let restPath = pathStr;
+      const startMatch = restPath.match(/^\((-?\d+),(-?\d+)\)/);
+      if (startMatch) {
+        out += startMatch[0];
+        restPath = restPath.substring(startMatch[0].length);
+      }
+      const tokenRegex = /(\[.*?\]\^\d+)|(b\[.*?\])|(\(-?\d+,-?\d+\))|(ne|nw|se|sw|[ewsn])|(\*|\^|_|[A-Z]?[←→])/g;
+      let match: RegExpExecArray | null;
+      while ((match = tokenRegex.exec(restPath)) !== null) {
+        const token = match[0];
+        if (token.startsWith('[')) {
+          const repMatch = token.match(/\[(.*?)\]\^(\d+)/);
+          if (repMatch) {
+            const subTokens =
+              repMatch[1].match(/(\(-?\d+,-?\d+\))|(ne|nw|se|sw|[ewsn])|(\*|\^|_|[A-Z]?[←→])/g) || [];
+            const kept = subTokens.filter((st) => !/^(ne|nw|se|sw|[ewsn])$/.test(st)).join('');
+            out += `[${kept}]^${repMatch[2]}`;
+          }
+        } else if (token.startsWith('b[')) {
+          const inner = token.slice(2, -1);
+          const coordMatches = [...inner.matchAll(/\((-?\d+),(-?\d+)\)([^()]*)/g)];
+          if (coordMatches.length >= 2) {
+            const fmtLeg = (m: RegExpMatchArray) => {
+              const mod = (m[3] || '').replace(/ne|nw|se|sw|[ewsn]/g, '');
+              return `(${m[1]},${m[2]})${mod}`;
+            };
+            out += `b[${fmtLeg(coordMatches[0])}${fmtLeg(coordMatches[1])}]`;
+          }
+        } else if (/^(ne|nw|se|sw|[ewsn])$/.test(token)) {
+          // Strip Bug Rail directional annotation
+        } else {
+          out += token;
+        }
+      }
+      return out;
+    })
+    .filter((s) => s.length > 0);
+
+  if (cleanedPaths.length === 0) return '';
+  return `${originPrefix}${cleanedPaths.join(';')}`;
 }

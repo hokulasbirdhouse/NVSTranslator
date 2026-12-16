@@ -15,107 +15,48 @@ import {
 import { BRANCH_MENU_ICONS, CURVE_MENU_ICONS, STRAIGHT_MENU_ICONS } from './menuIcons';
 import {
   BRANCH_EXTRA_ZONE_BY_MASK,
+  CLOCKWISE_DIRS,
   DrawGraph,
   DrawSegment,
   EMPTY_GRAPH,
   LongPressMenuTarget,
+  StandalonePart,
   canonicalSegment,
   cloneGraph,
   computeNodeMasks,
   findBlockSegmentAt,
   findEndpointAt,
   findHitSegment,
+  findIncidentSegments,
   findLongPressTarget,
   findNodeNear,
+  findStandalonePartAt,
   getBlockColor,
   graphToNVS,
+  isStandaloneSectionText,
+  parseStandaloneSection,
   pathsToDrawGraph,
   posKey,
   removeSegmentBlock,
   removeSegmentById,
+  removeStandalonePartById,
+  resolveSpriteSignature,
+  rotateStandalonePartDir,
   sanitizeGraph,
   setSegmentBlockPrefix,
+  setStandalonePartDir,
+  setStandalonePartPrefix,
+  stripBugFeaturesFromNVS,
   toggleOpenEndpoint,
   toggleSegmentBlockDir,
   tryAddSegment,
   validateGraph,
 } from './drawingLogic';
 
-// --- Passphrase Verification (SHA-256) ---
+// --- Editable Header Texts ---
 
-const BUG_RAIL_PASSPHRASE_SHA256 =
-  '2d2bbff77df32cdced1f9bca333e596117c0139a284b5246f6f159f852be5793';
-
-const SHA256_K = [
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
-function sha256Hex(input: string): string {
-  const bytes = new TextEncoder().encode(input);
-  const H = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-  ];
-  const bitLen = bytes.length * 8;
-  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
-  const padded = new Uint8Array(paddedLen);
-  padded.set(bytes);
-  padded[bytes.length] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
-  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
-
-  const w = new Uint32Array(64);
-  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
-
-  for (let offset = 0; offset < paddedLen; offset += 64) {
-    for (let i = 0; i < 16; i++) {
-      w[i] = view.getUint32(offset + i * 4, false);
-    }
-    for (let i = 16; i < 64; i++) {
-      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
-      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-    }
-
-    let [a, b, c, d, e, f, g, h] = H;
-    for (let i = 0; i < 64; i++) {
-      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
-      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const temp2 = (S0 + maj) >>> 0;
-
-      h = g;
-      g = f;
-      f = e;
-      e = (d + temp1) >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (temp1 + temp2) >>> 0;
-    }
-
-    H[0] = (H[0] + a) >>> 0;
-    H[1] = (H[1] + b) >>> 0;
-    H[2] = (H[2] + c) >>> 0;
-    H[3] = (H[3] + d) >>> 0;
-    H[4] = (H[4] + e) >>> 0;
-    H[5] = (H[5] + f) >>> 0;
-    H[6] = (H[6] + g) >>> 0;
-    H[7] = (H[7] + h) >>> 0;
-  }
-
-  return H.map((v) => v.toString(16).padStart(8, '0')).join('');
-}
+const APP_TITLE = 'NVS翻訳ツール';
+const APP_DESCRIPTION = 'NVSコード、配線図の相互翻訳ツール。/v1.0.2';
 
 // --- Types ---
 
@@ -236,6 +177,7 @@ interface ParseResult {
   origin: Vector;
   paths: RailPath[];
   requestedOrigin?: { x?: number; y?: number };
+  standaloneParts: StandalonePart[];
 }
 
 const parseNVS = (code: string): ParseResult => {
@@ -258,6 +200,16 @@ const parseNVS = (code: string): ParseResult => {
       requestedOrigin = { y: ry };
     }
     pathsCode = cleanCode.substring(originMatch[0].length);
+  }
+
+  let standaloneParts: StandalonePart[] = [];
+  const trailingSlashIdx = pathsCode.indexOf('/');
+  if (trailingSlashIdx !== -1) {
+    standaloneParts = parseStandaloneSection(pathsCode.slice(trailingSlashIdx + 1));
+    pathsCode = pathsCode.slice(0, trailingSlashIdx);
+  } else if (originMatch && isStandaloneSectionText(pathsCode, !originMatch[1])) {
+    standaloneParts = parseStandaloneSection(pathsCode);
+    pathsCode = '';
   }
 
   const pathStrings = pathsCode.split(';').filter(s => s.length > 0);
@@ -390,7 +342,7 @@ const parseNVS = (code: string): ParseResult => {
     paths.push(railPath);
   });
 
-  return { origin, paths, requestedOrigin };
+  return { origin, paths, requestedOrigin, standaloneParts };
 };
 
 const parseVector = (s: string): Vector => {
@@ -420,6 +372,7 @@ export default function App() {
   const [passphrase, setPassphrase] = useState('');
   const [bugRailUnlocked, setBugRailUnlocked] = useState(false);
   const [bugRailEnabled, setBugRailEnabled] = useState(false);
+  const [showDisableBugRailConfirm, setShowDisableBugRailConfirm] = useState(false);
   const [isLockHovered, setIsLockHovered] = useState(false);
   const [isLockFocused, setIsLockFocused] = useState(false);
 
@@ -461,7 +414,7 @@ export default function App() {
     didMutate: boolean;
     snapshot: DrawGraph;
     currentGraph: DrawGraph;
-    backStack: Array<{ anchor: Vector; addedSegId: string | null }>;
+    backStack: Array<{ anchor: Vector; prevGraph: DrawGraph; mutated: boolean }>;
   } | null>(null);
   const warpSessionRef = useRef<{
     pointerId: number;
@@ -483,12 +436,13 @@ export default function App() {
     currentGraph: DrawGraph;
     didErase: boolean;
     erasedBlockSegIds: Set<string>;
+    erasedStandaloneIds: Set<string>;
   } | null>(null);
 
   const isPassphraseValid = useMemo(() => {
     const trimmed = passphrase.trim();
     if (!trimmed) return false;
-    return sha256Hex(trimmed) === BUG_RAIL_PASSPHRASE_SHA256;
+    return resolveSpriteSignature(trimmed);
   }, [passphrase]);
   const showLockPopover = isLockHovered || isLockFocused;
 
@@ -621,10 +575,23 @@ export default function App() {
     };
   }, [mapMode]);
 
-  const { origin, paths, warning, usedPrefixes } = useMemo(() => {
+  const { origin, paths, standaloneParts, warning, usedPrefixes } = useMemo(() => {
     try {
       const raw = parseNVS(code);
-      if (raw.paths.length === 0) return { ...raw, warning: "", usedPrefixes: [] };
+      const activeStandalone = bugRailEnabled ? raw.standaloneParts : [];
+      if (raw.paths.length === 0) {
+        const prefixSet = new Set<string>();
+        activeStandalone.forEach((p) => {
+          if (p.prefix && p.prefix !== 'N') prefixSet.add(p.prefix);
+        });
+        return {
+          origin: raw.origin,
+          paths: [],
+          standaloneParts: activeStandalone,
+          warning: "",
+          usedPrefixes: Array.from(prefixSet).sort(),
+        };
+      }
 
       // 1. Convert all nodes to absolute coordinates first
       const absolutePaths = raw.paths.map(path => 
@@ -727,14 +694,19 @@ export default function App() {
           }
         });
       });
+      activeStandalone.forEach(part => {
+        if (part.prefix && part.prefix !== 'N') {
+          usedPrefixesSet.add(part.prefix);
+        }
+      });
       const usedPrefixes = Array.from(usedPrefixesSet).sort();
 
-      return { origin: raw.origin, paths: normalizedPaths, warning, usedPrefixes };
+      return { origin: raw.origin, paths: normalizedPaths, standaloneParts: activeStandalone, warning, usedPrefixes };
     } catch (e) {
       console.error("Parse error", e);
-      return { origin: { x: 0, y: 0 }, paths: [], warning: "", usedPrefixes: [] };
+      return { origin: { x: 0, y: 0 }, paths: [], standaloneParts: [], warning: "", usedPrefixes: [] };
     }
-  }, [code, mapMode]);
+  }, [code, mapMode, bugRailEnabled]);
 
   // --- Rendering ---
 
@@ -1571,6 +1543,51 @@ export default function App() {
       }
     });
 
+    if (bugRailEnabled && standaloneParts.length > 0) {
+      standaloneParts.forEach((part) => {
+        const px = offset.x + part.pos.x * size;
+        const py = offset.y - part.pos.y * size;
+        const dv = DIR_VECTORS[part.dir] || { x: 0.5, y: 0 };
+        const angle = Math.atan2(-dv.y, dv.x);
+        const blockSize = (GRID_SIZE * 11 / 12) * zoom;
+        const radius = 4 * zoom;
+
+        ctx.save();
+        ctx.translate(px, py);
+
+        ctx.fillStyle = getBlockColor(part.prefix, usedPrefixes);
+        ctx.beginPath();
+        ctx.roundRect(-blockSize / 2, -blockSize / 2, blockSize, blockSize, radius);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(0,0,0,0.2)';
+        ctx.lineWidth = 1 * zoom;
+        ctx.stroke();
+
+        ctx.save();
+        ctx.rotate(angle);
+
+        const arrowLen = blockSize * 0.6;
+        ctx.fillStyle = '#facc15';
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 1.5 * zoom;
+
+        ctx.beginPath();
+        ctx.moveTo(-arrowLen / 2, -arrowLen / 4);
+        ctx.lineTo(arrowLen / 6, -arrowLen / 4);
+        ctx.lineTo(arrowLen / 6, -arrowLen / 2);
+        ctx.lineTo(arrowLen / 2, 0);
+        ctx.lineTo(arrowLen / 6, arrowLen / 2);
+        ctx.lineTo(arrowLen / 6, arrowLen / 4);
+        ctx.lineTo(-arrowLen / 2, arrowLen / 4);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.restore();
+      });
+    }
+
     // 6. Active Drawing Mode Anchor & Warp Preview Overlays
     if (appMode === 'draw' && warpPreview) {
       const { srcSeg, newP1, newP2, curve, isValid } = warpPreview;
@@ -1662,7 +1679,7 @@ export default function App() {
       ctx.restore();
     }
 
-  }, [paths, origin, zoom, offset, usedPrefixes, mapMode, canvasSize, tilesReady, scaleLevel, bugRailEnabled, appMode, drawOverlayPos, warpPreview]);
+  }, [paths, standaloneParts, origin, zoom, offset, usedPrefixes, mapMode, canvasSize, tilesReady, scaleLevel, bugRailEnabled, appMode, drawOverlayPos, warpPreview]);
 
   // --- Drawing Mode Actions ---
 
@@ -1702,11 +1719,19 @@ export default function App() {
     eraseSessionRef.current = null;
 
     if (nextMode === 'draw') {
-      const imported = pathsToDrawGraph(paths);
+      const imported = pathsToDrawGraph(paths, standaloneParts);
       let maxLetterIdx = 1;
       imported.segments.forEach((s) => {
         if (s.block?.prefix && s.block.prefix.length === 1) {
           const codePoint = s.block.prefix.charCodeAt(0);
+          if (codePoint >= 65 && codePoint <= 90) {
+            maxLetterIdx = Math.max(maxLetterIdx, codePoint - 64);
+          }
+        }
+      });
+      imported.standaloneParts.forEach((p) => {
+        if (p.prefix && p.prefix.length === 1) {
+          const codePoint = p.prefix.charCodeAt(0);
           if (codePoint >= 65 && codePoint <= 90) {
             maxLetterIdx = Math.max(maxLetterIdx, codePoint - 64);
           }
@@ -1718,6 +1743,48 @@ export default function App() {
       setDrawTool('draw');
     }
     setAppMode(nextMode);
+  };
+
+  const handleToggleBugRail = () => {
+    if (!bugRailUnlocked) {
+      setBugRailUnlocked(true);
+      setBugRailEnabled(true);
+      return;
+    }
+    if (!bugRailEnabled) {
+      setBugRailEnabled(true);
+      return;
+    }
+    setShowDisableBugRailConfirm(true);
+  };
+
+  const confirmDisableBugRail = () => {
+    setShowDisableBugRailConfirm(false);
+    setBugRailEnabled(false);
+    clearLongPressTimer();
+    if (longPressMenu?.target.type === 'standalone-part-menu') {
+      setLongPressMenu(null);
+    }
+
+    const cleanedGraph = sanitizeGraph({
+      ...drawGraph,
+      standaloneParts: [],
+    });
+    setDrawGraph(cleanedGraph);
+    setUndoStack((prev) =>
+      prev.map((snap) =>
+        sanitizeGraph({
+          ...snap,
+          standaloneParts: [],
+        })
+      )
+    );
+
+    if (appMode === 'draw') {
+      setCode(graphToNVS(cleanedGraph));
+    } else {
+      setCode((prevCode) => stripBugFeaturesFromNVS(prevCode));
+    }
   };
 
   const handleUndo = () => {
@@ -1737,7 +1804,7 @@ export default function App() {
     setLongPressMenu(null);
     setDrawOverlayPos(null);
     setWarpPreview(null);
-    if (drawGraph.segments.length > 0) {
+    if (drawGraph.segments.length > 0 || (drawGraph.standaloneParts?.length || 0) > 0) {
       pushUndoSnapshot(drawGraph);
     }
     setDrawGraph(EMPTY_GRAPH);
@@ -1869,6 +1936,30 @@ export default function App() {
     setLongPressMenu(null);
   };
 
+  const handleSelectMenuStandalonePartPrefix = (prefix: string) => {
+    if (!longPressMenu || longPressMenu.target.type !== 'standalone-part-menu') return;
+    if (performance.now() - longPressMenu.openedAt < 240) return;
+    const next = setStandalonePartPrefix(drawGraph, longPressMenu.target.partId, prefix);
+    applyNewGraph(next, drawGraph);
+    setLongPressMenu(null);
+  };
+
+  const handleSelectMenuStandalonePartDir = (dir: Direction) => {
+    if (!longPressMenu || longPressMenu.target.type !== 'standalone-part-menu') return;
+    if (performance.now() - longPressMenu.openedAt < 240) return;
+    const next = setStandalonePartDir(drawGraph, longPressMenu.target.partId, dir);
+    applyNewGraph(next, drawGraph);
+    setLongPressMenu(null);
+  };
+
+  const handleDeleteMenuStandalonePart = () => {
+    if (!longPressMenu || longPressMenu.target.type !== 'standalone-part-menu') return;
+    if (performance.now() - longPressMenu.openedAt < 240) return;
+    const next = removeStandalonePartById(drawGraph, longPressMenu.target.partId);
+    applyNewGraph(next, drawGraph);
+    setLongPressMenu(null);
+  };
+
   // --- Interaction ---
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1931,17 +2022,27 @@ export default function App() {
       let current = cloneGraph(drawGraph);
       let didErase = false;
       const erasedBlockSegIds = new Set<string>();
+      const erasedStandaloneIds = new Set<string>();
 
-      const blockHit = findBlockSegmentAt(current, coords.gx, coords.gy, 0.52);
-      if (blockHit) {
-        current = removeSegmentBlock(current, blockHit.id);
-        erasedBlockSegIds.add(blockHit.id);
+      const standaloneHit = bugRailEnabled
+        ? findStandalonePartAt(current, coords.gx, coords.gy, 0.52)
+        : null;
+      if (standaloneHit) {
+        current = removeStandalonePartById(current, standaloneHit.id);
+        erasedStandaloneIds.add(standaloneHit.id);
         didErase = true;
       } else {
-        const hit = findHitSegment(current, coords.gx, coords.gy, 0.52);
-        if (hit) {
-          current = removeSegmentById(current, hit.id);
+        const blockHit = findBlockSegmentAt(current, coords.gx, coords.gy, 0.52);
+        if (blockHit) {
+          current = removeSegmentBlock(current, blockHit.id);
+          erasedBlockSegIds.add(blockHit.id);
           didErase = true;
+        } else {
+          const hit = findHitSegment(current, coords.gx, coords.gy, 0.52);
+          if (hit) {
+            current = removeSegmentById(current, hit.id);
+            didErase = true;
+          }
         }
       }
 
@@ -1956,13 +2057,19 @@ export default function App() {
         currentGraph: current,
         didErase,
         erasedBlockSegIds,
+        erasedStandaloneIds,
       };
       return;
     }
 
     // drawTool === 'draw'
     const nearNode = findNodeNear(drawGraph, coords.gx, coords.gy, 0.45);
-    const middleGrabSeg = nearNode ? null : findHitSegment(drawGraph, coords.gx, coords.gy, 0.55);
+    const standaloneTapHit =
+      !nearNode && bugRailEnabled
+        ? findStandalonePartAt(drawGraph, coords.gx, coords.gy, 0.48)
+        : null;
+    const middleGrabSeg =
+      nearNode || standaloneTapHit ? null : findHitSegment(drawGraph, coords.gx, coords.gy, 0.55);
 
     const ax = Math.max(mapBounds.minX, Math.min(mapBounds.maxX, Math.round(coords.gx)));
     const ay = Math.max(mapBounds.minY, Math.min(mapBounds.maxY, Math.round(coords.gy)));
@@ -2046,18 +2153,28 @@ export default function App() {
       for (let i = 1; i <= samples; i++) {
         const sx = session.prevGrid.x + (dx * i) / samples;
         const sy = session.prevGrid.y + (dy * i) / samples;
-        const blockHit = findBlockSegmentAt(session.currentGraph, sx, sy, 0.52);
-        if (blockHit && !session.erasedBlockSegIds.has(blockHit.id)) {
-          session.currentGraph = removeSegmentBlock(session.currentGraph, blockHit.id);
-          session.erasedBlockSegIds.add(blockHit.id);
+        const standaloneHit = bugRailEnabled
+          ? findStandalonePartAt(session.currentGraph, sx, sy, 0.52)
+          : null;
+        if (standaloneHit && !session.erasedStandaloneIds.has(standaloneHit.id)) {
+          session.currentGraph = removeStandalonePartById(session.currentGraph, standaloneHit.id);
+          session.erasedStandaloneIds.add(standaloneHit.id);
           session.didErase = true;
           changed = true;
         } else {
-          const hit = findHitSegment(session.currentGraph, sx, sy, 0.52);
-          if (hit && !session.erasedBlockSegIds.has(hit.id)) {
-            session.currentGraph = removeSegmentById(session.currentGraph, hit.id);
+          const blockHit = findBlockSegmentAt(session.currentGraph, sx, sy, 0.52);
+          if (blockHit && !session.erasedBlockSegIds.has(blockHit.id)) {
+            session.currentGraph = removeSegmentBlock(session.currentGraph, blockHit.id);
+            session.erasedBlockSegIds.add(blockHit.id);
             session.didErase = true;
             changed = true;
+          } else {
+            const hit = findHitSegment(session.currentGraph, sx, sy, 0.52);
+            if (hit && !session.erasedBlockSegIds.has(hit.id)) {
+              session.currentGraph = removeSegmentById(session.currentGraph, hit.id);
+              session.didErase = true;
+              changed = true;
+            }
           }
         }
       }
@@ -2236,17 +2353,42 @@ export default function App() {
         y: session.anchor.y + 2 * sy,
       };
 
-      // Dragging backward onto the previous anchor cancels the just-drawn step
+      // 1. Dragging backward onto the previous anchor in this stroke restores prevGraph (Plan C)
       const topBack = session.backStack[session.backStack.length - 1];
       if (topBack && topBack.anchor.x === nextPos.x && topBack.anchor.y === nextPos.y) {
         session.backStack.pop();
-        if (topBack.addedSegId) {
-          session.currentGraph = removeSegmentById(session.currentGraph, topBack.addedSegId);
+        if (topBack.mutated) {
+          session.currentGraph = cloneGraph(topBack.prevGraph);
           session.didMutate = true;
           updatedGraph = true;
         }
         session.anchor = { ...topBack.anchor };
         continue;
+      }
+
+      // 2. Rewind-erase existing rail from a degree-1 endpoint (including curved rails via diagonal drag)
+      const anchorKey = posKey(session.anchor.x, session.anchor.y);
+      if (!session.currentGraph.branches[anchorKey]) {
+        const incident = findIncidentSegments(session.currentGraph, session.anchor);
+        if (incident.length === 1) {
+          const seg = incident[0];
+          const otherEnd =
+            seg.p1.x === session.anchor.x && seg.p1.y === session.anchor.y ? seg.p2 : seg.p1;
+          if (otherEnd.x === nextPos.x && otherEnd.y === nextPos.y) {
+            session.backStack.push({
+              anchor: { ...session.anchor },
+              prevGraph: cloneGraph(session.currentGraph),
+              mutated: true,
+            });
+            session.currentGraph = removeSegmentById(session.currentGraph, seg.id, {
+              keepBlockAsStandalone: bugRailEnabled,
+            });
+            session.didMutate = true;
+            updatedGraph = true;
+            session.anchor = nextPos;
+            continue;
+          }
+        }
       }
 
       if (
@@ -2262,14 +2404,21 @@ export default function App() {
         bugRailEnabled,
       });
       if (res.added) {
-        const addedSeg = canonicalSegment(session.anchor, nextPos);
-        session.backStack.push({ anchor: { ...session.anchor }, addedSegId: addedSeg.id });
+        session.backStack.push({
+          anchor: { ...session.anchor },
+          prevGraph: cloneGraph(session.currentGraph),
+          mutated: true,
+        });
         session.currentGraph = res.next;
         session.didMutate = true;
         updatedGraph = true;
         session.anchor = nextPos;
       } else if (res.alreadyExists) {
-        session.backStack.push({ anchor: { ...session.anchor }, addedSegId: null });
+        session.backStack.push({
+          anchor: { ...session.anchor },
+          prevGraph: session.currentGraph,
+          mutated: false,
+        });
         session.anchor = nextPos;
       } else {
         break;
@@ -2334,15 +2483,23 @@ export default function App() {
       if (e.type === 'pointerup' && !session.moved && !session.longPressTriggered) {
         const coords = clientToGrid(e.clientX, e.clientY);
         if (coords) {
-          const ep = findEndpointAt(session.currentGraph, coords.gx, coords.gy, 0.6);
-          if (ep) {
-            const next = toggleOpenEndpoint(session.currentGraph, ep);
+          const standaloneHit = bugRailEnabled
+            ? findStandalonePartAt(session.currentGraph, coords.gx, coords.gy, 0.48)
+            : null;
+          if (standaloneHit) {
+            const next = rotateStandalonePartDir(session.currentGraph, standaloneHit.id);
             applyNewGraph(next, session.snapshot);
           } else {
-            const blockSeg = findBlockSegmentAt(session.currentGraph, coords.gx, coords.gy, 0.52);
-            if (blockSeg) {
-              const next = toggleSegmentBlockDir(session.currentGraph, blockSeg.id);
+            const ep = findEndpointAt(session.currentGraph, coords.gx, coords.gy, 0.6);
+            if (ep) {
+              const next = toggleOpenEndpoint(session.currentGraph, ep);
               applyNewGraph(next, session.snapshot);
+            } else {
+              const blockSeg = findBlockSegmentAt(session.currentGraph, coords.gx, coords.gy, 0.52);
+              if (blockSeg) {
+                const next = toggleSegmentBlockDir(session.currentGraph, blockSeg.id);
+                applyNewGraph(next, session.snapshot);
+              }
             }
           }
         }
@@ -2387,10 +2544,10 @@ export default function App() {
       <header className="bg-[#fcf4d9] px-6 py-3 shrink-0 flex items-center justify-between gap-4">
         <div className="flex items-baseline gap-4 min-w-0 flex-wrap">
           <h1 className="text-[28px] leading-tight font-bold text-black [text-shadow:2px_2px_3px_rgba(0,0,0,0.22)] shrink-0">
-            NVS翻訳ツール
+            {APP_TITLE}
           </h1>
           <p className="text-xs text-[#5c5548] leading-snug">
-            NVSコード、配線図の相互翻訳ツール。/v1.0.1
+            {APP_DESCRIPTION}
           </p>
         </div>
 
@@ -2431,14 +2588,7 @@ export default function App() {
                     <button
                       type="button"
                       onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => {
-                        if (!bugRailUnlocked) {
-                          setBugRailUnlocked(true);
-                          setBugRailEnabled(true);
-                        } else {
-                          setBugRailEnabled((prev) => !prev);
-                        }
-                      }}
+                      onClick={handleToggleBugRail}
                       className={bugRailEnabled ? activeBtn : inactiveBtn}
                     >
                       {!bugRailUnlocked
@@ -2516,13 +2666,13 @@ export default function App() {
                   }
                   title="ひとつ前に戻す（最大20回）"
                 >
-                  アンドゥ ({undoStack.length}/{MAX_UNDO})
+                  一つ戻る ({undoStack.length}/{MAX_UNDO})
                 </button>
                 <button
                   onClick={handleResetDraw}
-                  disabled={drawGraph.segments.length === 0}
+                  disabled={drawGraph.segments.length === 0 && (drawGraph.standaloneParts?.length || 0) === 0}
                   className={
-                    drawGraph.segments.length === 0
+                    drawGraph.segments.length === 0 && (drawGraph.standaloneParts?.length || 0) === 0
                       ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
                       : inactiveBtn
                   }
@@ -2598,7 +2748,7 @@ export default function App() {
           {bugRailUnlocked && (
             <div className="flex items-center gap-1.5">
               <button
-                onClick={() => setBugRailEnabled((prev) => !prev)}
+                onClick={handleToggleBugRail}
                 className={bugRailEnabled ? activeBtn : inactiveBtn}
               >
                 バグレール: {bugRailEnabled ? 'ON' : 'OFF'}
@@ -2809,6 +2959,102 @@ export default function App() {
                   </div>
                 </>
               )}
+
+              {longPressMenu.target.type === 'standalone-part-menu' && (
+                <>
+                  {/* 8-direction buttons */}
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {CLOCKWISE_DIRS.map((dir) => {
+                      const arrows: Record<Direction, string> = {
+                        n: '↑',
+                        ne: '↗',
+                        e: '→',
+                        se: '↘',
+                        s: '↓',
+                        sw: '↙',
+                        w: '←',
+                        nw: '↖',
+                      };
+                      const isActive =
+                        longPressMenu.target.type === 'standalone-part-menu' &&
+                        longPressMenu.target.currentDir === dir;
+                      return (
+                        <button
+                          key={dir}
+                          type="button"
+                          onClick={() => handleSelectMenuStandalonePartDir(dir)}
+                          title={`向き: ${dir}`}
+                          className={`w-8 h-8 rounded-[3px] flex items-center justify-center text-sm font-bold cursor-pointer border-2 transition-transform ${
+                            isActive
+                              ? 'bg-[#2a2a2a] text-[#facc15] border-[#facc15] scale-105'
+                              : 'bg-[#1a1a1a] text-white border-[#444444] hover:border-white'
+                          }`}
+                        >
+                          {arrows[dir]}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      onClick={handleDeleteMenuStandalonePart}
+                      title="パーツを削除"
+                      className="px-2 h-8 rounded-[3px] flex items-center justify-center text-xs font-bold bg-[#3a1212] text-red-200 border border-red-700 hover:border-white cursor-pointer"
+                    >
+                      削除
+                    </button>
+                  </div>
+
+                  {/* Parts A-Z Color Swatches + Unlock '+' */}
+                  <div className="flex flex-wrap items-center gap-1">
+                    {Array.from({ length: unlockedPartCount }, (_, idx) => {
+                      const letter = String.fromCharCode(65 + idx);
+                      const previewPrefixes = Array.from(new Set([...usedPrefixes, letter]))
+                        .filter((p) => p !== 'N')
+                        .sort();
+                      const swatchColor = getBlockColor(letter, previewPrefixes);
+                      const isActive =
+                        longPressMenu.target.type === 'standalone-part-menu' &&
+                        longPressMenu.target.currentPrefix === letter;
+                      return (
+                        <button
+                          key={letter}
+                          type="button"
+                          onClick={() => handleSelectMenuStandalonePartPrefix(letter)}
+                          style={{ backgroundColor: swatchColor }}
+                          title={`パーツ ${letter} に変更`}
+                          className={`w-8 h-8 rounded-[3px] flex items-center justify-center text-xs font-bold text-white [text-shadow:0_1px_2px_rgba(0,0,0,0.9)] cursor-pointer border-2 transition-transform ${
+                            isActive
+                              ? 'border-[#facc15] scale-105'
+                              : 'border-black/40 hover:border-white'
+                          }`}
+                        >
+                          {letter}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      disabled={unlockedPartCount >= 26}
+                      onClick={() => {
+                        if (performance.now() - longPressMenu.openedAt < 240) return;
+                        setUnlockedPartCount((prev) => Math.min(26, prev + 1));
+                      }}
+                      title={
+                        unlockedPartCount >= 26
+                          ? 'Zまで解放済みです'
+                          : `${String.fromCharCode(65 + unlockedPartCount)}を追加`
+                      }
+                      className={`w-8 h-8 rounded-[3px] flex items-center justify-center text-sm font-bold border ${
+                        unlockedPartCount >= 26
+                          ? 'bg-[#1a1a1a] text-[#555555] border-[#333333] cursor-not-allowed'
+                          : 'bg-black text-white border-[#666666] hover:border-white cursor-pointer'
+                      }`}
+                    >
+                      ＋
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
             );
           })()}
@@ -2866,6 +3112,38 @@ export default function App() {
             />
           </div>
       </main>
+
+      {showDisableBugRailConfirm && (
+        <div
+          className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
+          onClick={() => setShowDisableBugRailConfirm(false)}
+        >
+          <div
+            className="bg-white border border-[#767676] rounded-[3px] shadow-lg max-w-sm w-full p-4 text-xs text-black"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <p className="leading-relaxed mb-4">
+              バグレールをOFFにするとバグを利用して配置したパーツが消えます。本当にOFFにしますか？
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowDisableBugRailConfirm(false)}
+                className={inactiveBtn}
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                onClick={confirmDisableBugRail}
+                className="px-2.5 py-1 text-xs border border-red-700 bg-red-600 hover:bg-red-700 text-white font-bold rounded-[3px] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                OFFにする
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

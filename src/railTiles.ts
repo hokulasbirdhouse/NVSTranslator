@@ -284,6 +284,11 @@ export function getRailSprite(url: string): HTMLCanvasElement | undefined {
   return spriteCache.get(url);
 }
 
+export const ATLAS_PALETTE_WORDS: readonly number[] = [
+  0x348f7ee1, 0x49439069, 0x99901924, 0xf54f2193,
+  0x554a3c02, 0x9d8ba989, 0x6d2d5f5f, 0xde79559b,
+];
+
 export function getFailedTileUrls(): string[] {
   return Array.from(failedTileUrls);
 }
