@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
 import { Lock, Unlock } from 'lucide-react';
 import {
   BRANCH_MASKS,
@@ -25,6 +25,9 @@ import {
   computeBlockTowardEndForDir,
   computeNodeMasks,
   createStandalonePartId,
+  distToCurveSegment,
+  evaluateMultiCopy,
+  evaluateMultiMove,
   findBlockSegmentAt,
   findEndpointAt,
   findHitSegment,
@@ -36,6 +39,7 @@ import {
   getBlockColor,
   getBlockDirection,
   getSegmentMidpoint,
+  getSegmentStubAttrs,
   graphToNVS,
   isStandaloneSectionText,
   parseStandaloneSection,
@@ -43,18 +47,22 @@ import {
   posKey,
   removeSegmentBlock,
   removeSegmentById,
+  removeSelectedItems,
   removeStandalonePartById,
   resolveSpriteSignature,
   rotateStandalonePartDir,
   sanitizeGraph,
+  selectInRect,
   setSegmentBlockPrefix,
   setStandalonePartPrefix,
+  stripBugFeaturesFromGraph,
   stripBugFeaturesFromNVS,
   toggleOpenEndpoint,
   toggleSegmentBlockDir,
   tryAddSegment,
   validateGraph,
 } from './drawingLogic';
+import { CodeHighlightSpan, expandAndLocateNVS, findAnyNodeNear } from './nvsHighlight';
 
 // --- Editable Header Texts ---
 
@@ -173,6 +181,31 @@ const getCurveGeometry = (p1: Vector, p2: Vector, curve: 'up' | 'down') => {
 // --- Constants ---
 
 const GRID_SIZE = 40; // 1b = 40px
+
+type CellState = {
+  x: number;
+  y: number;
+  solidMask: number;
+  edgeMask: number;
+  offEdgeMask: number;
+  curveSrcs: string[];
+  curveZoneCount: number;
+  branchZoneCount: number;
+  isBranch: boolean;
+  isOffTarget: boolean;
+  isOpen: boolean;
+  isEnd: boolean;
+  hasErasedLine: boolean;
+  isError: boolean;
+};
+
+const countMaskBits = (mask: number) => {
+  let c = 0;
+  for (const b of BIT_ORDER) {
+    if ((mask & b) !== 0) c++;
+  }
+  return c;
+};
 
 // --- Parser Logic ---
 
@@ -353,6 +386,725 @@ const parseVector = (s: string): Vector => {
   return m ? { x: parseInt(m[1]), y: parseInt(m[2]) } : { x: 0, y: 0 };
 };
 
+function computeDiagramRenderState(
+  paths: RailPath[],
+  standaloneParts: StandalonePart[],
+  bugRailEnabled: boolean
+): { cellMap: Map<string, CellState>; visualSignature: string } {
+  const existingRailStubs = new Set<string>();
+  const uniqueSegs = new Map<string, [Vector, Vector]>();
+  const branchNodesSet = new Set<string>();
+
+  const registerUniqueSeg = (a: Vector, b: Vector, curve?: 'up' | 'down') => {
+    if (a.x === b.x && a.y === b.y) return;
+    const swap = a.x > b.x || (a.x === b.x && a.y > b.y);
+    const p1 = swap ? b : a;
+    const p2 = swap ? a : b;
+    const key = `${p1.x},${p1.y}_${p2.x},${p2.y}${curve ? `_${curve}` : ''}`;
+    if (!uniqueSegs.has(key)) uniqueSegs.set(key, [p1, p2]);
+  };
+
+  paths.forEach((path) => {
+    for (let i = 0; i < path.length - 1; i++) {
+      const n1 = path[i];
+      const n2 = path[i + 1];
+      registerUniqueSeg(n1.pos, n2.pos, n1.attr.curve);
+      if (n1.attr.curve) {
+        const cg = getCurveGeometry(n1.pos, n2.pos, n1.attr.curve);
+        if (cg) {
+          if (cg.dir1) existingRailStubs.add(`${n1.pos.x},${n1.pos.y}_${cg.dir1}`);
+          if (cg.dir2) existingRailStubs.add(`${n2.pos.x},${n2.pos.y}_${cg.dir2}`);
+        }
+      } else {
+        const dx = n2.pos.x - n1.pos.x;
+        const dy = n2.pos.y - n1.pos.y;
+        const steps = Math.max(Math.abs(dx), Math.abs(dy));
+        if (steps > 0) {
+          const stepX = dx / steps;
+          const stepY = dy / steps;
+          for (let s = 0; s < steps; s++) {
+            const curX = Math.round(n1.pos.x + s * stepX);
+            const curY = Math.round(n1.pos.y + s * stepY);
+            const fwd = vecToDir(stepX, stepY);
+            if (fwd) existingRailStubs.add(`${curX},${curY}_${fwd}`);
+          }
+          for (let s = 1; s <= steps; s++) {
+            const curX = Math.round(n1.pos.x + s * stepX);
+            const curY = Math.round(n1.pos.y + s * stepY);
+            const bwd = vecToDir(-stepX, -stepY);
+            if (bwd) existingRailStubs.add(`${curX},${curY}_${bwd}`);
+          }
+        }
+      }
+    }
+  });
+
+  paths.forEach((path) => {
+    path.forEach((node) => {
+      if (node.attr.isBranch) {
+        if (node.attr.branchOn || node.attr.branchOff) {
+          branchNodesSet.add(`${node.pos.x},${node.pos.y}`);
+        }
+        if (node.attr.branchOn) {
+          const dx = node.attr.branchOn.x;
+          const dy = node.attr.branchOn.y;
+          registerUniqueSeg(node.pos, { x: node.pos.x + dx, y: node.pos.y + dy });
+          const steps = Math.max(Math.abs(dx), Math.abs(dy));
+          if (steps > 0) {
+            const stepX = dx / steps;
+            const stepY = dy / steps;
+            for (let s = 0; s < steps; s++) {
+              const curX = Math.round(node.pos.x + s * stepX);
+              const curY = Math.round(node.pos.y + s * stepY);
+              const fwd = vecToDir(stepX, stepY);
+              if (fwd) existingRailStubs.add(`${curX},${curY}_${fwd}`);
+            }
+            for (let s = 1; s <= steps; s++) {
+              const curX = Math.round(node.pos.x + s * stepX);
+              const curY = Math.round(node.pos.y + s * stepY);
+              const bwd = vecToDir(-stepX, -stepY);
+              if (bwd) existingRailStubs.add(`${curX},${curY}_${bwd}`);
+            }
+          }
+        }
+        if (node.attr.branchOff) {
+          const dx = node.attr.branchOff.x;
+          const dy = node.attr.branchOff.y;
+          registerUniqueSeg(node.pos, { x: node.pos.x + dx, y: node.pos.y + dy });
+          const steps = Math.max(Math.abs(dx), Math.abs(dy));
+          if (steps > 0) {
+            const stepX = dx / steps;
+            const stepY = dy / steps;
+            for (let s = 0; s < steps; s++) {
+              const curX = Math.round(node.pos.x + s * stepX);
+              const curY = Math.round(node.pos.y + s * stepY);
+              const fwd = vecToDir(stepX, stepY);
+              if (fwd) existingRailStubs.add(`${curX},${curY}_${fwd}`);
+            }
+            for (let s = 1; s <= steps; s++) {
+              const curX = Math.round(node.pos.x + s * stepX);
+              const curY = Math.round(node.pos.y + s * stepY);
+              const bwd = vecToDir(-stepX, -stepY);
+              if (bwd) existingRailStubs.add(`${curX},${curY}_${bwd}`);
+            }
+          }
+        }
+      }
+    });
+  });
+
+  const nodeSegmentDegree = new Map<string, number>();
+  uniqueSegs.forEach(([p1, p2]) => {
+    const k1 = `${p1.x},${p1.y}`;
+    const k2 = `${p2.x},${p2.y}`;
+    nodeSegmentDegree.set(k1, (nodeSegmentDegree.get(k1) || 0) + 1);
+    nodeSegmentDegree.set(k2, (nodeSegmentDegree.get(k2) || 0) + 1);
+  });
+
+  const erasedStubs = new Set<string>();
+  const addedStubs: { pos: Vector; dir: Direction }[] = [];
+
+  if (bugRailEnabled) {
+    const classifyAnnotation = (pos: Vector, dir: Direction) => {
+      const key = `${pos.x},${pos.y}_${dir}`;
+      if (existingRailStubs.has(key)) {
+        erasedStubs.add(key);
+      } else {
+        const pKey = `${pos.x},${pos.y}`;
+        if ((nodeSegmentDegree.get(pKey) || 0) === 1 && !branchNodesSet.has(pKey)) {
+          addedStubs.push({ pos, dir });
+        }
+      }
+    };
+
+    paths.forEach((path) => {
+      path.forEach((node) => {
+        if (node.attr.directions && node.attr.directions.length > 0) {
+          node.attr.directions.forEach((dir) => classifyAnnotation(node.pos, dir));
+        }
+        if (node.attr.isBranch) {
+          if (node.attr.branchOn && node.attr.branchOnDirections) {
+            const vOn = { x: node.pos.x + node.attr.branchOn.x, y: node.pos.y + node.attr.branchOn.y };
+            node.attr.branchOnDirections.forEach((dir) => classifyAnnotation(vOn, dir));
+          }
+          if (node.attr.branchOff && node.attr.branchOffDirections) {
+            const vOff = { x: node.pos.x + node.attr.branchOff.x, y: node.pos.y + node.attr.branchOff.y };
+            node.attr.branchOffDirections.forEach((dir) => classifyAnnotation(vOff, dir));
+          }
+        }
+      });
+    });
+  }
+
+  const cellMap = new Map<string, CellState>();
+  const getCell = (x: number, y: number): CellState => {
+    const key = `${x},${y}`;
+    let cell = cellMap.get(key);
+    if (!cell) {
+      cell = {
+        x,
+        y,
+        solidMask: 0,
+        edgeMask: 0,
+        offEdgeMask: 0,
+        curveSrcs: [],
+        curveZoneCount: 0,
+        branchZoneCount: 0,
+        isBranch: false,
+        isOffTarget: false,
+        isOpen: false,
+        isEnd: false,
+        hasErasedLine: false,
+        isError: false,
+      };
+      cellMap.set(key, cell);
+    }
+    return cell;
+  };
+
+  const addStubToCell = (x: number, y: number, dir: Direction) => {
+    const key = `${x},${y}_${dir}`;
+    const cell = getCell(x, y);
+    if (erasedStubs.has(key)) {
+      cell.hasErasedLine = true;
+    } else {
+      cell.solidMask |= DIR_BITS[dir];
+    }
+  };
+
+  const segmentEndpoints: Array<[Vector, Vector]> = [];
+  paths.forEach((path) => {
+    path.forEach((node, nodeIdx) => {
+      const cell = getCell(node.pos.x, node.pos.y);
+      if (node.attr.isOpen) cell.isOpen = true;
+      if (nodeIdx === 0 || nodeIdx === path.length - 1) cell.isEnd = true;
+      if (node.attr.isBranch) cell.isBranch = true;
+
+      ALL_DIRS.forEach((d) => {
+        if (erasedStubs.has(`${node.pos.x},${node.pos.y}_${d}`)) {
+          cell.hasErasedLine = true;
+        }
+      });
+    });
+
+    for (let i = 0; i < path.length - 1; i++) {
+      const n1 = path[i];
+      const n2 = path[i + 1];
+      segmentEndpoints.push([n1.pos, n2.pos]);
+
+      if (n1.attr.curve) {
+        const cg = getCurveGeometry(n1.pos, n2.pos, n1.attr.curve);
+        if (cg) {
+          if (cg.dir1) addStubToCell(n1.pos.x, n1.pos.y, cg.dir1);
+          if (cg.dir2) addStubToCell(n2.pos.x, n2.pos.y, cg.dir2);
+
+          const curveDef = CURVE_TILES[cg.kind];
+          const cCell = getCell(cg.cx, cg.cy);
+          cCell.curveSrcs.push(curveDef.centerSrc);
+          cCell.curveZoneCount += 1;
+
+          const a1Cell = getCell(cg.cx + curveDef.adj1.dx, cg.cy + curveDef.adj1.dy);
+          a1Cell.curveSrcs.push(curveDef.adj1.src);
+          a1Cell.curveZoneCount += 1;
+
+          const a2Cell = getCell(cg.cx + curveDef.adj2.dx, cg.cy + curveDef.adj2.dy);
+          a2Cell.curveSrcs.push(curveDef.adj2.src);
+          a2Cell.curveZoneCount += 1;
+
+          getCell(cg.ctrlX, cg.ctrlY).curveZoneCount += 1;
+        } else {
+          getCell(n1.pos.x, n1.pos.y).isError = true;
+          getCell(n2.pos.x, n2.pos.y).isError = true;
+        }
+      } else {
+        const dx = n2.pos.x - n1.pos.x;
+        const dy = n2.pos.y - n1.pos.y;
+        const absDx = Math.abs(dx);
+        const absDy = Math.abs(dy);
+        const isAxisOrDiag = absDx === 0 || absDy === 0 || absDx === absDy;
+        const isOddLength = absDx % 2 !== 0 || absDy % 2 !== 0;
+        const steps = Math.max(absDx, absDy);
+
+        if (steps > 0 && isAxisOrDiag) {
+          const stepX = Math.sign(dx);
+          const stepY = Math.sign(dy);
+          if (!bugRailEnabled && isOddLength) {
+            for (let s = 1; s <= steps; s++) {
+              getCell(n1.pos.x + s * stepX, n1.pos.y + s * stepY).isError = true;
+            }
+          } else {
+            const fwdDir = vecToDir(stepX, stepY);
+            const bwdDir = vecToDir(-stepX, -stepY);
+
+            if (fwdDir) addStubToCell(n1.pos.x, n1.pos.y, fwdDir);
+            if (bwdDir) addStubToCell(n2.pos.x, n2.pos.y, bwdDir);
+
+            if (fwdDir && bwdDir) {
+              const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
+              for (let s = 1; s < steps; s++) {
+                const curX = n1.pos.x + s * stepX;
+                const curY = n1.pos.y + s * stepY;
+                getCell(curX, curY).edgeMask |= pairMask;
+              }
+            }
+          }
+        } else if (steps > 0) {
+          getCell(n1.pos.x, n1.pos.y).isError = true;
+          getCell(n2.pos.x, n2.pos.y).isError = true;
+        }
+      }
+    }
+
+    path.forEach((node) => {
+      if (node.attr.isBranch) {
+        if (node.attr.branchOn) {
+          const dx = node.attr.branchOn.x;
+          const dy = node.attr.branchOn.y;
+          const absDx = Math.abs(dx);
+          const absDy = Math.abs(dy);
+          const isAxisOrDiag = absDx === 0 || absDy === 0 || absDx === absDy;
+          const isOddLength = absDx % 2 !== 0 || absDy % 2 !== 0;
+          const steps = Math.max(absDx, absDy);
+          if (steps > 0 && isAxisOrDiag) {
+            const stepX = Math.sign(dx);
+            const stepY = Math.sign(dy);
+            if (!bugRailEnabled && isOddLength) {
+              for (let s = 1; s <= steps; s++) {
+                getCell(node.pos.x + s * stepX, node.pos.y + s * stepY).isError = true;
+              }
+            } else {
+              const fwdDir = vecToDir(stepX, stepY);
+              const bwdDir = vecToDir(-stepX, -stepY);
+              if (fwdDir) addStubToCell(node.pos.x, node.pos.y, fwdDir);
+
+              const vOnX = node.pos.x + dx;
+              const vOnY = node.pos.y + dy;
+              segmentEndpoints.push([node.pos, { x: vOnX, y: vOnY }]);
+              const vOnCell = getCell(vOnX, vOnY);
+              vOnCell.isEnd = true;
+              if (node.attr.branchOnOpen) vOnCell.isOpen = true;
+              if (bwdDir) addStubToCell(vOnX, vOnY, bwdDir);
+
+              if (fwdDir && bwdDir) {
+                const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
+                for (let s = 1; s < steps; s++) {
+                  const curX = node.pos.x + s * stepX;
+                  const curY = node.pos.y + s * stepY;
+                  getCell(curX, curY).edgeMask |= pairMask;
+                }
+              }
+            }
+          } else if (steps > 0) {
+            getCell(node.pos.x, node.pos.y).isError = true;
+            getCell(node.pos.x + dx, node.pos.y + dy).isError = true;
+          }
+        }
+
+        if (node.attr.branchOff) {
+          const dx = node.attr.branchOff.x;
+          const dy = node.attr.branchOff.y;
+          const absDx = Math.abs(dx);
+          const absDy = Math.abs(dy);
+          const isAxisOrDiag = absDx === 0 || absDy === 0 || absDx === absDy;
+          const isOddLength = absDx % 2 !== 0 || absDy % 2 !== 0;
+          const steps = Math.max(absDx, absDy);
+          if (steps > 0 && isAxisOrDiag) {
+            const stepX = Math.sign(dx);
+            const stepY = Math.sign(dy);
+            if (!bugRailEnabled && isOddLength) {
+              for (let s = 1; s <= steps; s++) {
+                getCell(node.pos.x + s * stepX, node.pos.y + s * stepY).isError = true;
+              }
+            } else {
+              const fwdDir = vecToDir(stepX, stepY);
+              const bwdDir = vecToDir(-stepX, -stepY);
+              if (fwdDir) addStubToCell(node.pos.x, node.pos.y, fwdDir);
+
+              if (fwdDir && bwdDir) {
+                const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
+                for (let s = 1; s < steps; s++) {
+                  const curX = node.pos.x + s * stepX;
+                  const curY = node.pos.y + s * stepY;
+                  getCell(curX, curY).offEdgeMask |= pairMask;
+                }
+              }
+
+              const vOffX = node.pos.x + dx;
+              const vOffY = node.pos.y + dy;
+              segmentEndpoints.push([node.pos, { x: vOffX, y: vOffY }]);
+              const vOffCell = getCell(vOffX, vOffY);
+              vOffCell.isOffTarget = true;
+              vOffCell.isEnd = true;
+              if (node.attr.branchOffOpen) vOffCell.isOpen = true;
+              if (bwdDir) addStubToCell(vOffX, vOffY, bwdDir);
+            }
+          } else if (steps > 0) {
+            getCell(node.pos.x, node.pos.y).isError = true;
+            getCell(node.pos.x + dx, node.pos.y + dy).isError = true;
+          }
+        }
+      }
+    });
+  });
+
+  addedStubs.forEach(({ pos, dir }) => {
+    const cell = getCell(pos.x, pos.y);
+    cell.solidMask |= DIR_BITS[dir];
+  });
+
+  if (!bugRailEnabled) {
+    segmentEndpoints.forEach(([p1, p2]) => {
+      const c1 = cellMap.get(`${p1.x},${p1.y}`);
+      const c2 = cellMap.get(`${p2.x},${p2.y}`);
+      if (c1?.isBranch && c2?.isBranch) {
+        c1.isError = true;
+        c2.isError = true;
+      }
+    });
+
+    const branchCellsSnapshot = Array.from(cellMap.values()).filter(
+      (c) => c.isBranch && BRANCH_MASKS.has(c.solidMask)
+    );
+    branchCellsSnapshot.forEach((bc) => {
+      const offsets = BRANCH_EXTRA_ZONE_BY_MASK[bc.solidMask];
+      if (!offsets) return;
+      offsets.forEach((off) => {
+        getCell(bc.x + off.x, bc.y + off.y).branchZoneCount += 1;
+      });
+    });
+
+    cellMap.forEach((cell) => {
+      if (cell.solidMask !== 0 && (cell.edgeMask !== 0 || cell.offEdgeMask !== 0)) {
+        cell.isError = true;
+      }
+    });
+  }
+
+  cellMap.forEach((cell) => {
+    if (cell.hasErasedLine && cell.edgeMask !== 0) {
+      ALL_DIRS.forEach((d) => {
+        if (erasedStubs.has(`${cell.x},${cell.y}_${d}`)) {
+          cell.edgeMask &= ~DIR_BITS[d];
+        }
+      });
+    }
+    if ((cell.solidMask !== 0 || cell.hasErasedLine) && cell.edgeMask !== 0) {
+      cell.solidMask |= cell.edgeMask;
+      cell.edgeMask = 0;
+    }
+  });
+
+  if (!bugRailEnabled) {
+    type CornerState = {
+      slashCells: CellState[];
+      backslashCells: CellState[];
+    };
+    const corners = new Map<string, CornerState>();
+    const getCorner = (kx: number, ky: number): CornerState => {
+      const key = `${kx},${ky}`;
+      let c = corners.get(key);
+      if (!c) {
+        c = { slashCells: [], backslashCells: [] };
+        corners.set(key, c);
+      }
+      return c;
+    };
+
+    cellMap.forEach((cell) => {
+      const mask = cell.solidMask | cell.edgeMask | cell.offEdgeMask;
+      if (mask === 0) return;
+      if ((mask & 2) !== 0) getCorner(cell.x, cell.y).slashCells.push(cell);
+      if ((mask & 32) !== 0) getCorner(cell.x - 1, cell.y - 1).slashCells.push(cell);
+      if ((mask & 8) !== 0) getCorner(cell.x, cell.y - 1).backslashCells.push(cell);
+      if ((mask & 128) !== 0) getCorner(cell.x - 1, cell.y).backslashCells.push(cell);
+    });
+
+    corners.forEach((corner) => {
+      if (corner.slashCells.length > 0 && corner.backslashCells.length > 0) {
+        corner.slashCells.forEach((c) => {
+          c.isError = true;
+        });
+        corner.backslashCells.forEach((c) => {
+          c.isError = true;
+        });
+      }
+    });
+  }
+
+  // Evaluate per-cell error flags deterministically & build visual signature
+  const cellSigEntries: string[] = [];
+  cellMap.forEach((cell) => {
+    let cellError = cell.isError;
+    if (!bugRailEnabled) {
+      if (cell.curveZoneCount > 1) {
+        cellError = true;
+      } else if (
+        cell.curveZoneCount === 1 &&
+        (cell.solidMask !== 0 ||
+          cell.edgeMask !== 0 ||
+          cell.offEdgeMask !== 0 ||
+          cell.hasErasedLine ||
+          cell.isBranch ||
+          cell.isOffTarget)
+      ) {
+        cellError = true;
+      }
+
+      if (cell.branchZoneCount > 1) {
+        cellError = true;
+      } else if (
+        cell.branchZoneCount === 1 &&
+        (cell.solidMask !== 0 ||
+          cell.edgeMask !== 0 ||
+          cell.offEdgeMask !== 0 ||
+          cell.hasErasedLine ||
+          cell.isBranch ||
+          cell.isOffTarget ||
+          cell.curveZoneCount > 0)
+      ) {
+        cellError = true;
+      }
+
+      if (cell.edgeMask !== 0 && cell.offEdgeMask !== 0) {
+        cellError = true;
+      }
+      if (cell.offEdgeMask !== 0 && !OFF_EDGE_TILES[cell.offEdgeMask]) {
+        cellError = true;
+      }
+      if (cell.edgeMask !== 0 && !EDGE_TILES[cell.edgeMask]) {
+        cellError = true;
+      }
+    }
+
+    const bitCount = countMaskBits(cell.solidMask);
+    if (bitCount > 0) {
+      if (cell.isBranch) {
+        if (!BRANCH_MASKS.has(cell.solidMask) || !NORMAL_NODE_TILES[cell.solidMask]) {
+          if (!bugRailEnabled) cellError = true;
+        }
+      } else if (cell.isOffTarget) {
+        if (bitCount === 1) {
+          const tile = cell.isOpen
+            ? OPEN_END_TILES[cell.solidMask]
+            : NORMAL_NODE_TILES[cell.solidMask];
+          if (!tile && !bugRailEnabled) cellError = true;
+        } else if (!OFF_NODE_TILES[cell.solidMask] && !bugRailEnabled) {
+          cellError = true;
+        }
+      } else {
+        if (bitCount === 1) {
+          const tile = cell.isOpen
+            ? OPEN_END_TILES[cell.solidMask]
+            : NORMAL_NODE_TILES[cell.solidMask];
+          if (!tile && !bugRailEnabled) cellError = true;
+        } else if (!(!BRANCH_MASKS.has(cell.solidMask) && NORMAL_NODE_TILES[cell.solidMask])) {
+          if (!bugRailEnabled) cellError = true;
+        }
+      }
+    }
+
+    cell.isError = cellError;
+
+    const hasVisible =
+      cellError ||
+      cell.solidMask !== 0 ||
+      cell.edgeMask !== 0 ||
+      cell.offEdgeMask !== 0 ||
+      cell.curveSrcs.length > 0;
+    if (hasVisible) {
+      if (cellError) {
+        cellSigEntries.push(`${cell.x},${cell.y}:ERR`);
+      } else {
+        const sortedCurves = cell.curveSrcs.length > 1 ? [...cell.curveSrcs].sort().join('+') : (cell.curveSrcs[0] || '');
+        cellSigEntries.push(
+          `${cell.x},${cell.y}:s=${cell.solidMask},e=${cell.edgeMask},oe=${cell.offEdgeMask},c=${sortedCurves},b=${cell.isBranch ? 1 : 0},o=${cell.isOffTarget ? 1 : 0},op=${bitCount === 1 && cell.isOpen ? 1 : 0}`
+        );
+      }
+    }
+  });
+  cellSigEntries.sort();
+
+  const blockSigEntries: string[] = [];
+  paths.forEach((path) => {
+    for (let i = 0; i < path.length - 1; i++) {
+      const n1 = path[i];
+      const n2 = path[i + 1];
+      if (!n1.attr.hasBlock) continue;
+      if (n1.pos.x === n2.pos.x && n1.pos.y === n2.pos.y) continue;
+      blockSigEntries.push(
+        `${n1.pos.x},${n1.pos.y}->${n2.pos.x},${n2.pos.y}:${n1.attr.curve || ''}:${n1.attr.hasBlock}:${n1.attr.blockPrefix || ''}`
+      );
+    }
+  });
+  blockSigEntries.sort();
+
+  const partSigEntries: string[] = [];
+  if (bugRailEnabled && standaloneParts.length > 0) {
+    standaloneParts.forEach((p) => {
+      partSigEntries.push(`${p.pos.x},${p.pos.y}:${p.prefix || ''}:${p.dir}`);
+    });
+    partSigEntries.sort();
+  }
+
+  const visualSignature = `${cellSigEntries.join('|')}#${blockSigEntries.join('|')}#${partSigEntries.join('|')}`;
+  return { cellMap, visualSignature };
+}
+
+function parseAndNormalizeNVS(
+  rawCode: string,
+  mapMode: 'horizontal' | 'vertical',
+  bugRailEnabled: boolean
+) {
+  try {
+    const raw = parseNVS(rawCode);
+    const activeStandalone = bugRailEnabled ? raw.standaloneParts : [];
+    if (raw.paths.length === 0) {
+      const prefixSet = new Set<string>();
+      activeStandalone.forEach((p) => {
+        if (p.prefix && p.prefix !== 'N') prefixSet.add(p.prefix);
+      });
+      const { cellMap, visualSignature } = computeDiagramRenderState([], activeStandalone, bugRailEnabled);
+      return {
+        origin: raw.origin,
+        totalOffset: { x: raw.origin.x, y: raw.origin.y },
+        paths: [] as RailPath[],
+        standaloneParts: activeStandalone,
+        warning: '',
+        usedPrefixes: Array.from(prefixSet).sort(),
+        cellMap,
+        visualSignature,
+      };
+    }
+
+    const absolutePaths = raw.paths.map((path) =>
+      path.map((node) => ({
+        ...node,
+        pos: {
+          x: raw.origin.x + node.pos.x,
+          y: raw.origin.y + node.pos.y,
+        },
+      }))
+    );
+
+    let minX = Infinity, maxX = -Infinity;
+    let minY = Infinity, maxY = -Infinity;
+    const expandBounds = (x: number, y: number) => {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    };
+    absolutePaths.forEach((path) => {
+      path.forEach((node) => {
+        expandBounds(node.pos.x, node.pos.y);
+        if (node.attr.isBranch) {
+          if (node.attr.branchOn) {
+            expandBounds(node.pos.x + node.attr.branchOn.x, node.pos.y + node.attr.branchOn.y);
+          }
+          if (node.attr.branchOff) {
+            expandBounds(node.pos.x + node.attr.branchOff.x, node.pos.y + node.attr.branchOff.y);
+          }
+        }
+      });
+    });
+
+    const bounds =
+      mapMode === 'horizontal'
+        ? { minX: 1, maxX: 240, minY: 1, maxY: 27 }
+        : { minX: 1, maxX: 48, minY: 1, maxY: 168 };
+
+    let shiftX = 0;
+    let shiftY = 0;
+    let warning = '';
+
+    if (minY < 1) {
+      shiftY = 1 - minY;
+      if (raw.requestedOrigin?.y !== undefined) {
+        warning = `警告: 指定されたY座標 ${raw.requestedOrigin.y} ではパスが正の領域に収まりません。`;
+      }
+    }
+    if (maxY + shiftY > bounds.maxY) {
+      warning = (warning ? warning + ' ' : '') + '警告: ノードが方眼の垂直範囲外にはみ出しています。';
+    }
+
+    if (raw.requestedOrigin && raw.requestedOrigin.x !== undefined) {
+      if (minX < 1) {
+        shiftX = 1 - minX;
+        warning = (warning ? warning + ' ' : '') + `警告: 指定されたX座標 ${raw.requestedOrigin.x} ではパスが正の領域に収まりません。`;
+      }
+      if (maxX + shiftX > bounds.maxX) {
+        warning = (warning ? warning + ' ' : '') + '警告: ノードが方眼の水平範囲外にはみ出しています。';
+      }
+    } else {
+      shiftX = minX < 1 ? 1 - minX : 0;
+      if (maxX + shiftX > bounds.maxX) {
+        const over = maxX + shiftX - bounds.maxX;
+        const canShiftLeft = minX + shiftX - 1;
+        const actualShiftLeft = Math.min(over, canShiftLeft);
+        shiftX -= actualShiftLeft;
+        if (maxX + shiftX > bounds.maxX) {
+          warning = (warning ? warning + ' ' : '') + '警告: ノードが方眼の水平範囲外にはみ出しています。';
+        }
+      }
+    }
+
+    const normalizedPaths = absolutePaths.map((path) =>
+      path.map((node) => ({
+        ...node,
+        pos: {
+          x: node.pos.x + shiftX,
+          y: node.pos.y + shiftY,
+        },
+      }))
+    );
+
+    const usedPrefixesSet = new Set<string>();
+    normalizedPaths.forEach((path) => {
+      path.forEach((node) => {
+        if (node.attr.blockPrefix && node.attr.blockPrefix !== 'N') {
+          usedPrefixesSet.add(node.attr.blockPrefix);
+        }
+      });
+    });
+    activeStandalone.forEach((part) => {
+      if (part.prefix && part.prefix !== 'N') {
+        usedPrefixesSet.add(part.prefix);
+      }
+    });
+    const usedPrefixes = Array.from(usedPrefixesSet).sort();
+    const { cellMap, visualSignature } = computeDiagramRenderState(
+      normalizedPaths,
+      activeStandalone,
+      bugRailEnabled
+    );
+
+    return {
+      origin: raw.origin,
+      totalOffset: { x: raw.origin.x + shiftX, y: raw.origin.y + shiftY },
+      paths: normalizedPaths,
+      standaloneParts: activeStandalone,
+      warning,
+      usedPrefixes,
+      cellMap,
+      visualSignature,
+    };
+  } catch (e) {
+    console.error('Parse error', e);
+    return {
+      origin: { x: 0, y: 0 },
+      totalOffset: { x: 0, y: 0 },
+      paths: [] as RailPath[],
+      standaloneParts: [] as StandalonePart[],
+      warning: '',
+      usedPrefixes: [] as string[],
+      cellMap: new Map<string, CellState>(),
+      visualSignature: '##',
+    };
+  }
+}
+
+const EMPTY_RENDER_SIG = '##';
+
 // --- Main Component ---
 
 export default function App() {
@@ -379,14 +1131,35 @@ export default function App() {
   const [isLockHovered, setIsLockHovered] = useState(false);
   const [isLockFocused, setIsLockFocused] = useState(false);
 
-  // --- Drawing Mode State ---
+  // --- Unified Editing & Undo History ---
   const MAX_UNDO = 20;
-  const [appMode, setAppMode] = useState<'decode' | 'draw'>('decode');
-  const [drawTool, setDrawTool] = useState<'draw' | 'move' | 'erase'>('draw');
+  type UndoEntry = { code: string; graph: DrawGraph };
+  const [drawTool, setDrawTool] = useState<'draw' | 'move' | 'erase' | 'select' | 'copy'>('draw');
   const [drawGraph, setDrawGraph] = useState<DrawGraph>(EMPTY_GRAPH);
-  const [undoStack, setUndoStack] = useState<DrawGraph[]>([]);
+  const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
+  const committedCheckpointRef = useRef<{ code: string; graph: DrawGraph; sig: string }>({
+    code: '',
+    graph: EMPTY_GRAPH,
+    sig: EMPTY_RENDER_SIG,
+  });
   const [drawOverlayPos, setDrawOverlayPos] = useState<Vector | null>(null);
   const [unlockedPartCount, setUnlockedPartCount] = useState<number>(1);
+  const [selection, setSelection] = useState<{ segIds: string[]; partIds: string[] }>({
+    segIds: [],
+    partIds: [],
+  });
+  const [rectSelectPreview, setRectSelectPreview] = useState<{
+    start: Vector;
+    current: Vector;
+  } | null>(null);
+  const [multiWarpPreview, setMultiWarpPreview] = useState<{
+    mode: 'move' | 'copy';
+    srcSegs: DrawSegment[];
+    srcParts: StandalonePart[];
+    previewSegs: DrawSegment[];
+    previewParts: StandalonePart[];
+    isValid: boolean;
+  } | null>(null);
   const [warpPreview, setWarpPreview] = useState<{
     srcSeg: DrawSegment;
     newP1: Vector;
@@ -402,6 +1175,34 @@ export default function App() {
     isValid: boolean;
   } | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [codeHighlight, setCodeHighlight] = useState<{
+    code: string;
+    spans: CodeHighlightSpan[];
+  } | null>(null);
+  const [textareaScrollTop, setTextareaScrollTop] = useState(0);
+  const [textareaInnerWidth, setTextareaInnerWidth] = useState(0);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const firstHighlightMarkRef = useRef<HTMLElement | null>(null);
+  const lastTapRef = useRef<{
+    time: number;
+    gridPos: Vector;
+    revertState?: {
+      code: string;
+      graph: DrawGraph;
+      sig: string;
+      undoStack: UndoEntry[];
+    };
+  } | null>(null);
+  const panTapRef = useRef<{
+    pointerId: number;
+    button: number;
+    startClient: Vector;
+    moved: boolean;
+  } | null>(null);
+  const emptyTapRef = useRef<{
+    pointerId: number;
+    startClient: Vector;
+  } | null>(null);
   const [longPressMenu, setLongPressMenu] = useState<{
     target: LongPressMenuTarget;
     fingerX: number;
@@ -426,12 +1227,16 @@ export default function App() {
     moved: boolean;
     longPressTriggered: boolean;
     didMutate: boolean;
+    snapshotCode: string;
     snapshot: DrawGraph;
     currentGraph: DrawGraph;
     backStack: Array<{ anchor: Vector; prevGraph: DrawGraph; mutated: boolean }>;
   } | null>(null);
   const warpSessionRef = useRef<{
     pointerId: number;
+    mode: 'move' | 'copy';
+    moved: boolean;
+    startClient: { x: number; y: number };
     srcSeg: DrawSegment;
     grabGrid: Vector;
     snapshot: DrawGraph;
@@ -445,6 +1250,9 @@ export default function App() {
   } | null>(null);
   const partWarpSessionRef = useRef<{
     pointerId: number;
+    mode: 'move' | 'copy';
+    moved: boolean;
+    startClient: { x: number; y: number };
     origPos: Vector;
     origDir: Direction;
     prefix?: string;
@@ -456,12 +1264,39 @@ export default function App() {
     candidate: DrawGraph | null;
     isValid: boolean;
   } | null>(null);
+  const rectSelectSessionRef = useRef<{
+    pointerId: number;
+    startClient: { x: number; y: number };
+    startGrid: Vector;
+    currentGrid: Vector;
+    moved: boolean;
+  } | null>(null);
+  const multiWarpSessionRef = useRef<{
+    pointerId: number;
+    mode: 'move' | 'copy';
+    moved: boolean;
+    startClient: { x: number; y: number };
+    segIds: string[];
+    partIds: string[];
+    srcSegs: DrawSegment[];
+    srcParts: StandalonePart[];
+    grabGrid: Vector;
+    snapshot: DrawGraph;
+    dx: number;
+    dy: number;
+    candidate: DrawGraph | null;
+    isValid: boolean;
+    nextSegIds: string[];
+    nextPartIds: string[];
+  } | null>(null);
   const eraseSessionRef = useRef<{
     pointerId: number;
     prevGrid: Vector;
+    snapshotCode: string;
     snapshot: DrawGraph;
     currentGraph: DrawGraph;
     didErase: boolean;
+    pendingSelection: { segIds: string[]; partIds: string[] } | null;
     erasedBlockSegIds: Set<string>;
     erasedStandaloneIds: Set<string>;
     erasedStandalonePosKeys: Set<string>;
@@ -603,138 +1438,57 @@ export default function App() {
     };
   }, [mapMode]);
 
-  const { origin, paths, standaloneParts, warning, usedPrefixes } = useMemo(() => {
-    try {
-      const raw = parseNVS(code);
-      const activeStandalone = bugRailEnabled ? raw.standaloneParts : [];
-      if (raw.paths.length === 0) {
-        const prefixSet = new Set<string>();
-        activeStandalone.forEach((p) => {
-          if (p.prefix && p.prefix !== 'N') prefixSet.add(p.prefix);
-        });
-        return {
-          origin: raw.origin,
-          paths: [],
-          standaloneParts: activeStandalone,
-          warning: "",
-          usedPrefixes: Array.from(prefixSet).sort(),
-        };
-      }
+  const { origin, totalOffset, paths, standaloneParts, warning, usedPrefixes, cellMap, visualSignature } = useMemo(
+    () => parseAndNormalizeNVS(code, mapMode, bugRailEnabled),
+    [code, mapMode, bugRailEnabled]
+  );
 
-      // 1. Convert all nodes to absolute coordinates first
-      const absolutePaths = raw.paths.map(path => 
-        path.map(node => ({
-          ...node,
-          pos: {
-            x: raw.origin.x + node.pos.x,
-            y: raw.origin.y + node.pos.y
-          }
-        }))
-      );
-
-      // 2. Find global bounds of absolute coordinates (including branch destinations)
-      let minX = Infinity, maxX = -Infinity;
-      let minY = Infinity, maxY = -Infinity;
-      const expandBounds = (x: number, y: number) => {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      };
-      absolutePaths.forEach(path => {
-        path.forEach(node => {
-          expandBounds(node.pos.x, node.pos.y);
-          if (node.attr.isBranch) {
-            if (node.attr.branchOn) {
-              expandBounds(node.pos.x + node.attr.branchOn.x, node.pos.y + node.attr.branchOn.y);
-            }
-            if (node.attr.branchOff) {
-              expandBounds(node.pos.x + node.attr.branchOff.x, node.pos.y + node.attr.branchOff.y);
-            }
-          }
-        });
-      });
-
-      const bounds = mapMode === 'horizontal' 
-        ? { minX: 1, maxX: 240, minY: 1, maxY: 27 }
-        : { minX: 1, maxX: 48, minY: 1, maxY: 168 };
-
-      // 3. Calculate Shifts
-      let shiftX = 0;
-      let shiftY = 0;
-      let warning = "";
-
-      // Y Shift: Always ensure minY >= 1
-      if (minY < 1) {
-        shiftY = 1 - minY;
-        if (raw.requestedOrigin?.y !== undefined) {
-          warning = `警告: 指定されたY座標 ${raw.requestedOrigin.y} ではパスが正の領域に収まりません。`;
-        }
-      }
-      // Check if maxY exceeds bounds after shift
-      if (maxY + shiftY > bounds.maxY) {
-        warning = (warning ? warning + " " : "") + "警告: ノードが方眼の垂直範囲外にはみ出しています。";
-      }
-
-      // X Shift
-      if (raw.requestedOrigin && raw.requestedOrigin.x !== undefined) {
-        // Fixed X origin provided
-        if (minX < 1) {
-          shiftX = 1 - minX;
-          warning = (warning ? warning + " " : "") + `警告: 指定されたX座標 ${raw.requestedOrigin.x} ではパスが正の領域に収まりません。`;
-        }
-        if (maxX + shiftX > bounds.maxX) {
-          warning = (warning ? warning + " " : "") + "警告: ノードが方眼の水平範囲外にはみ出しています。";
-        }
-      } else {
-        // Flexible X origin (numeric-only or no origin)
-        // Ensure minX >= 1
-        shiftX = minX < 1 ? 1 - minX : 0;
-        // If it exceeds maxX, try to shift left
-        if (maxX + shiftX > bounds.maxX) {
-          const over = (maxX + shiftX) - bounds.maxX;
-          const canShiftLeft = (minX + shiftX) - 1;
-          const actualShiftLeft = Math.min(over, canShiftLeft);
-          shiftX -= actualShiftLeft;
-          
-          // If still exceeds maxX after shifting left as much as possible
-          if (maxX + shiftX > bounds.maxX) {
-            warning = (warning ? warning + " " : "") + "警告: ノードが方眼の水平範囲外にはみ出しています。";
-          }
-        }
-      }
-
-      const normalizedPaths = absolutePaths.map(path => 
-        path.map(node => ({
-          ...node,
-          pos: {
-            x: node.pos.x + shiftX,
-            y: node.pos.y + shiftY
-          }
-        }))
-      );
-
-      const usedPrefixesSet = new Set<string>();
-      normalizedPaths.forEach(path => {
-        path.forEach(node => {
-          if (node.attr.blockPrefix && node.attr.blockPrefix !== 'N') {
-            usedPrefixesSet.add(node.attr.blockPrefix);
-          }
-        });
-      });
-      activeStandalone.forEach(part => {
-        if (part.prefix && part.prefix !== 'N') {
-          usedPrefixesSet.add(part.prefix);
-        }
-      });
-      const usedPrefixes = Array.from(usedPrefixesSet).sort();
-
-      return { origin: raw.origin, paths: normalizedPaths, standaloneParts: activeStandalone, warning, usedPrefixes };
-    } catch (e) {
-      console.error("Parse error", e);
-      return { origin: { x: 0, y: 0 }, paths: [], standaloneParts: [], warning: "", usedPrefixes: [] };
+  useEffect(() => {
+    if (visualSignature !== committedCheckpointRef.current.sig) {
+      committedCheckpointRef.current.sig = visualSignature;
+      const nextGraph = pathsToDrawGraph(paths, standaloneParts, { bugRailEnabled });
+      committedCheckpointRef.current.graph = cloneGraph(nextGraph);
+      setDrawGraph(nextGraph);
     }
-  }, [code, mapMode, bugRailEnabled]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mapMode]);
+
+  useLayoutEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    if (ta.clientWidth !== textareaInnerWidth) {
+      setTextareaInnerWidth(ta.clientWidth);
+    }
+    if (ta.scrollTop !== textareaScrollTop) {
+      setTextareaScrollTop(ta.scrollTop);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [code, codeHighlight]);
+
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const ro = new ResizeObserver(() => {
+      setTextareaInnerWidth(ta.clientWidth);
+    });
+    ro.observe(ta);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const ta = textareaRef.current;
+    const mark = firstHighlightMarkRef.current;
+    if (!ta || !mark || !codeHighlight || codeHighlight.spans.length === 0) return;
+    const markTop = mark.offsetTop;
+    const markBottom = markTop + mark.offsetHeight;
+    const viewTop = ta.scrollTop;
+    const viewH = ta.clientHeight;
+    if (markTop < viewTop + 4 || markBottom > viewTop + viewH - 4) {
+      const nextScroll = Math.max(0, markTop - viewH / 2 + mark.offsetHeight / 2);
+      ta.scrollTop = nextScroll;
+      setTextareaScrollTop(ta.scrollTop);
+    }
+  }, [codeHighlight, textareaInnerWidth]);
 
   // --- Rendering ---
 
@@ -812,455 +1566,44 @@ export default function App() {
     ctx.lineWidth = scaleLevel === 0.5 ? 1 : 2;
     ctx.strokeRect(gridAreaX, gridAreaY, gridAreaW, gridAreaH);
 
-    // 2. Collect existing rail stubs (half-block segments occupied by rails)
-    const existingRailStubs = new Set<string>();
+    // 2. Draw Yellow Selection Halo behind selected rail tiles
+    const showActiveSelection =
+      (selection.segIds.length > 0 || selection.partIds.length > 0) &&
+      !(multiWarpPreview && multiWarpPreview.mode === 'move');
 
-    paths.forEach((path) => {
-      for (let i = 0; i < path.length - 1; i++) {
-        const n1 = path[i];
-        const n2 = path[i + 1];
-        if (n1.attr.curve) {
-          const cg = getCurveGeometry(n1.pos, n2.pos, n1.attr.curve);
+    if (showActiveSelection && selection.segIds.length > 0) {
+      const selSegSet = new Set(selection.segIds);
+      ctx.save();
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = Math.max(10, 14 * zoom);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (const seg of drawGraph.segments) {
+        if (!selSegSet.has(seg.id)) continue;
+        const p1x = offset.x + seg.p1.x * size;
+        const p1y = offset.y - seg.p1.y * size;
+        const p2x = offset.x + seg.p2.x * size;
+        const p2y = offset.y - seg.p2.y * size;
+        ctx.beginPath();
+        ctx.moveTo(p1x, p1y);
+        if (seg.curve) {
+          const cg = getCurveGeometry(seg.p1, seg.p2, seg.curve);
           if (cg) {
-            if (cg.dir1) existingRailStubs.add(`${n1.pos.x},${n1.pos.y}_${cg.dir1}`);
-            if (cg.dir2) existingRailStubs.add(`${n2.pos.x},${n2.pos.y}_${cg.dir2}`);
-          }
-        } else {
-          const dx = n2.pos.x - n1.pos.x;
-          const dy = n2.pos.y - n1.pos.y;
-          const steps = Math.max(Math.abs(dx), Math.abs(dy));
-          if (steps > 0) {
-            const stepX = dx / steps;
-            const stepY = dy / steps;
-            for (let s = 0; s < steps; s++) {
-              const curX = Math.round(n1.pos.x + s * stepX);
-              const curY = Math.round(n1.pos.y + s * stepY);
-              const fwd = vecToDir(stepX, stepY);
-              if (fwd) existingRailStubs.add(`${curX},${curY}_${fwd}`);
-            }
-            for (let s = 1; s <= steps; s++) {
-              const curX = Math.round(n1.pos.x + s * stepX);
-              const curY = Math.round(n1.pos.y + s * stepY);
-              const bwd = vecToDir(-stepX, -stepY);
-              if (bwd) existingRailStubs.add(`${curX},${curY}_${bwd}`);
-            }
-          }
-        }
-      }
-    });
-
-    // Register branch lines in existingRailStubs
-    paths.forEach((path) => {
-      path.forEach((node) => {
-        if (node.attr.isBranch) {
-          if (node.attr.branchOn) {
-            const dx = node.attr.branchOn.x;
-            const dy = node.attr.branchOn.y;
-            const steps = Math.max(Math.abs(dx), Math.abs(dy));
-            if (steps > 0) {
-              const stepX = dx / steps;
-              const stepY = dy / steps;
-              for (let s = 0; s < steps; s++) {
-                const curX = Math.round(node.pos.x + s * stepX);
-                const curY = Math.round(node.pos.y + s * stepY);
-                const fwd = vecToDir(stepX, stepY);
-                if (fwd) existingRailStubs.add(`${curX},${curY}_${fwd}`);
-              }
-              for (let s = 1; s <= steps; s++) {
-                const curX = Math.round(node.pos.x + s * stepX);
-                const curY = Math.round(node.pos.y + s * stepY);
-                const bwd = vecToDir(-stepX, -stepY);
-                if (bwd) existingRailStubs.add(`${curX},${curY}_${bwd}`);
-              }
-            }
-          }
-          if (node.attr.branchOff) {
-            const dx = node.attr.branchOff.x;
-            const dy = node.attr.branchOff.y;
-            const steps = Math.max(Math.abs(dx), Math.abs(dy));
-            if (steps > 0) {
-              const stepX = dx / steps;
-              const stepY = dy / steps;
-              for (let s = 0; s < steps; s++) {
-                const curX = Math.round(node.pos.x + s * stepX);
-                const curY = Math.round(node.pos.y + s * stepY);
-                const fwd = vecToDir(stepX, stepY);
-                if (fwd) existingRailStubs.add(`${curX},${curY}_${fwd}`);
-              }
-              for (let s = 1; s <= steps; s++) {
-                const curX = Math.round(node.pos.x + s * stepX);
-                const curY = Math.round(node.pos.y + s * stepY);
-                const bwd = vecToDir(-stepX, -stepY);
-                if (bwd) existingRailStubs.add(`${curX},${curY}_${bwd}`);
-              }
-            }
-          }
-        }
-      });
-    });
-
-    // Classify direction annotations (Bug Rail mode only): if overlaps existing rail/branch -> erase, else -> add half-cell stub
-    const erasedStubs = new Set<string>();
-    const addedStubs: { pos: Vector; dir: Direction }[] = [];
-
-    if (bugRailEnabled) {
-      paths.forEach((path) => {
-        path.forEach((node) => {
-          if (node.attr.directions && node.attr.directions.length > 0) {
-            node.attr.directions.forEach((dir) => {
-              const key = `${node.pos.x},${node.pos.y}_${dir}`;
-              if (existingRailStubs.has(key)) {
-                erasedStubs.add(key);
-              } else {
-                addedStubs.push({ pos: node.pos, dir });
-              }
-            });
-          }
-          if (node.attr.isBranch) {
-            if (node.attr.branchOn && node.attr.branchOnDirections) {
-              const vOn = { x: node.pos.x + node.attr.branchOn.x, y: node.pos.y + node.attr.branchOn.y };
-              node.attr.branchOnDirections.forEach((dir) => {
-                const key = `${vOn.x},${vOn.y}_${dir}`;
-                if (existingRailStubs.has(key)) {
-                  erasedStubs.add(key);
-                } else {
-                  addedStubs.push({ pos: vOn, dir });
-                }
-              });
-            }
-            if (node.attr.branchOff && node.attr.branchOffDirections) {
-              const vOff = { x: node.pos.x + node.attr.branchOff.x, y: node.pos.y + node.attr.branchOff.y };
-              node.attr.branchOffDirections.forEach((dir) => {
-                const key = `${vOff.x},${vOff.y}_${dir}`;
-                if (existingRailStubs.has(key)) {
-                  erasedStubs.add(key);
-                } else {
-                  addedStubs.push({ pos: vOff, dir });
-                }
-              });
-            }
-          }
-        });
-      });
-    }
-
-    // 3. Build 2D Cell State Map for Tile Rasterization
-    type CellState = {
-      x: number;
-      y: number;
-      solidMask: number;
-      edgeMask: number;
-      offEdgeMask: number;
-      curveSrcs: string[];
-      curveZoneCount: number;
-      branchZoneCount: number;
-      isBranch: boolean;
-      isOffTarget: boolean;
-      isOpen: boolean;
-      isEnd: boolean;
-      hasErasedLine: boolean;
-      isError: boolean;
-    };
-
-    const cellMap = new Map<string, CellState>();
-    const getCell = (x: number, y: number): CellState => {
-      const key = `${x},${y}`;
-      let cell = cellMap.get(key);
-      if (!cell) {
-        cell = {
-          x,
-          y,
-          solidMask: 0,
-          edgeMask: 0,
-          offEdgeMask: 0,
-          curveSrcs: [],
-          curveZoneCount: 0,
-          branchZoneCount: 0,
-          isBranch: false,
-          isOffTarget: false,
-          isOpen: false,
-          isEnd: false,
-          hasErasedLine: false,
-          isError: false,
-        };
-        cellMap.set(key, cell);
-      }
-      return cell;
-    };
-
-    const addStubToCell = (x: number, y: number, dir: Direction) => {
-      const key = `${x},${y}_${dir}`;
-      const cell = getCell(x, y);
-      if (erasedStubs.has(key)) {
-        cell.hasErasedLine = true;
-      } else {
-        cell.solidMask |= DIR_BITS[dir];
-      }
-    };
-
-    // Populate cells from paths
-    const segmentEndpoints: Array<[Vector, Vector]> = [];
-    paths.forEach((path) => {
-      path.forEach((node, nodeIdx) => {
-        const cell = getCell(node.pos.x, node.pos.y);
-        if (node.attr.isOpen) cell.isOpen = true;
-        if (nodeIdx === 0 || nodeIdx === path.length - 1) cell.isEnd = true;
-        if (node.attr.isBranch) cell.isBranch = true;
-
-        ALL_DIRS.forEach((d) => {
-          if (erasedStubs.has(`${node.pos.x},${node.pos.y}_${d}`)) {
-            cell.hasErasedLine = true;
-          }
-        });
-      });
-
-      for (let i = 0; i < path.length - 1; i++) {
-        const n1 = path[i];
-        const n2 = path[i + 1];
-        segmentEndpoints.push([n1.pos, n2.pos]);
-
-        if (n1.attr.curve) {
-          const cg = getCurveGeometry(n1.pos, n2.pos, n1.attr.curve);
-          if (cg) {
-            if (cg.dir1) addStubToCell(n1.pos.x, n1.pos.y, cg.dir1);
-            if (cg.dir2) addStubToCell(n2.pos.x, n2.pos.y, cg.dir2);
-
-            const curveDef = CURVE_TILES[cg.kind];
-            const cCell = getCell(cg.cx, cg.cy);
-            cCell.curveSrcs.push(curveDef.centerSrc);
-            cCell.curveZoneCount += 1;
-
-            const a1Cell = getCell(cg.cx + curveDef.adj1.dx, cg.cy + curveDef.adj1.dy);
-            a1Cell.curveSrcs.push(curveDef.adj1.src);
-            a1Cell.curveZoneCount += 1;
-
-            const a2Cell = getCell(cg.cx + curveDef.adj2.dx, cg.cy + curveDef.adj2.dy);
-            a2Cell.curveSrcs.push(curveDef.adj2.src);
-            a2Cell.curveZoneCount += 1;
-
-            // 4th cell completing the 2x2 curve square
-            getCell(cg.ctrlX, cg.ctrlY).curveZoneCount += 1;
+            ctx.quadraticCurveTo(
+              offset.x + cg.ctrlX * size,
+              offset.y - cg.ctrlY * size,
+              p2x,
+              p2y
+            );
           } else {
-            getCell(n1.pos.x, n1.pos.y).isError = true;
-            getCell(n2.pos.x, n2.pos.y).isError = true;
+            ctx.lineTo(p2x, p2y);
           }
         } else {
-          const dx = n2.pos.x - n1.pos.x;
-          const dy = n2.pos.y - n1.pos.y;
-          const absDx = Math.abs(dx);
-          const absDy = Math.abs(dy);
-          const isAxisOrDiag = absDx === 0 || absDy === 0 || absDx === absDy;
-          const isOddLength = absDx % 2 !== 0 || absDy % 2 !== 0;
-          const steps = Math.max(absDx, absDy);
-
-          if (steps > 0 && isAxisOrDiag) {
-            const stepX = Math.sign(dx);
-            const stepY = Math.sign(dy);
-            if (!bugRailEnabled && isOddLength) {
-              for (let s = 1; s <= steps; s++) {
-                getCell(n1.pos.x + s * stepX, n1.pos.y + s * stepY).isError = true;
-              }
-            } else {
-              const fwdDir = vecToDir(stepX, stepY);
-              const bwdDir = vecToDir(-stepX, -stepY);
-
-              if (fwdDir) addStubToCell(n1.pos.x, n1.pos.y, fwdDir);
-              if (bwdDir) addStubToCell(n2.pos.x, n2.pos.y, bwdDir);
-
-              if (fwdDir && bwdDir) {
-                const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
-                for (let s = 1; s < steps; s++) {
-                  const curX = n1.pos.x + s * stepX;
-                  const curY = n1.pos.y + s * stepY;
-                  getCell(curX, curY).edgeMask |= pairMask;
-                }
-              }
-            }
-          } else if (steps > 0) {
-            getCell(n1.pos.x, n1.pos.y).isError = true;
-            getCell(n2.pos.x, n2.pos.y).isError = true;
-          }
+          ctx.lineTo(p2x, p2y);
         }
+        ctx.stroke();
       }
-
-      // Populate branches
-      path.forEach((node) => {
-        if (node.attr.isBranch) {
-          if (node.attr.branchOn) {
-            const dx = node.attr.branchOn.x;
-            const dy = node.attr.branchOn.y;
-            const absDx = Math.abs(dx);
-            const absDy = Math.abs(dy);
-            const isAxisOrDiag = absDx === 0 || absDy === 0 || absDx === absDy;
-            const isOddLength = absDx % 2 !== 0 || absDy % 2 !== 0;
-            const steps = Math.max(absDx, absDy);
-            if (steps > 0 && isAxisOrDiag) {
-              const stepX = Math.sign(dx);
-              const stepY = Math.sign(dy);
-              if (!bugRailEnabled && isOddLength) {
-                for (let s = 1; s <= steps; s++) {
-                  getCell(node.pos.x + s * stepX, node.pos.y + s * stepY).isError = true;
-                }
-              } else {
-                const fwdDir = vecToDir(stepX, stepY);
-                const bwdDir = vecToDir(-stepX, -stepY);
-                if (fwdDir) addStubToCell(node.pos.x, node.pos.y, fwdDir);
-
-                const vOnX = node.pos.x + dx;
-                const vOnY = node.pos.y + dy;
-                segmentEndpoints.push([node.pos, { x: vOnX, y: vOnY }]);
-                const vOnCell = getCell(vOnX, vOnY);
-                vOnCell.isEnd = true;
-                if (node.attr.branchOnOpen) vOnCell.isOpen = true;
-                if (bwdDir) addStubToCell(vOnX, vOnY, bwdDir);
-
-                if (fwdDir && bwdDir) {
-                  const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
-                  for (let s = 1; s < steps; s++) {
-                    const curX = node.pos.x + s * stepX;
-                    const curY = node.pos.y + s * stepY;
-                    getCell(curX, curY).edgeMask |= pairMask;
-                  }
-                }
-              }
-            } else if (steps > 0) {
-              getCell(node.pos.x, node.pos.y).isError = true;
-              getCell(node.pos.x + dx, node.pos.y + dy).isError = true;
-            }
-          }
-
-          if (node.attr.branchOff) {
-            const dx = node.attr.branchOff.x;
-            const dy = node.attr.branchOff.y;
-            const absDx = Math.abs(dx);
-            const absDy = Math.abs(dy);
-            const isAxisOrDiag = absDx === 0 || absDy === 0 || absDx === absDy;
-            const isOddLength = absDx % 2 !== 0 || absDy % 2 !== 0;
-            const steps = Math.max(absDx, absDy);
-            if (steps > 0 && isAxisOrDiag) {
-              const stepX = Math.sign(dx);
-              const stepY = Math.sign(dy);
-              if (!bugRailEnabled && isOddLength) {
-                for (let s = 1; s <= steps; s++) {
-                  getCell(node.pos.x + s * stepX, node.pos.y + s * stepY).isError = true;
-                }
-              } else {
-                const fwdDir = vecToDir(stepX, stepY);
-                const bwdDir = vecToDir(-stepX, -stepY);
-                if (fwdDir) addStubToCell(node.pos.x, node.pos.y, fwdDir);
-
-                if (fwdDir && bwdDir) {
-                  const pairMask = DIR_BITS[fwdDir] | DIR_BITS[bwdDir];
-                  for (let s = 1; s < steps; s++) {
-                    const curX = node.pos.x + s * stepX;
-                    const curY = node.pos.y + s * stepY;
-                    getCell(curX, curY).offEdgeMask |= pairMask;
-                  }
-                }
-
-                const vOffX = node.pos.x + dx;
-                const vOffY = node.pos.y + dy;
-                segmentEndpoints.push([node.pos, { x: vOffX, y: vOffY }]);
-                const vOffCell = getCell(vOffX, vOffY);
-                vOffCell.isOffTarget = true;
-                vOffCell.isEnd = true;
-                if (node.attr.branchOffOpen) vOffCell.isOpen = true;
-                if (bwdDir) addStubToCell(vOffX, vOffY, bwdDir);
-              }
-            } else if (steps > 0) {
-              getCell(node.pos.x, node.pos.y).isError = true;
-              getCell(node.pos.x + dx, node.pos.y + dy).isError = true;
-            }
-          }
-        }
-      });
-    });
-
-    // Add un-overlapped half-cell direction stubs
-    addedStubs.forEach(({ pos, dir }) => {
-      const cell = getCell(pos.x, pos.y);
-      cell.solidMask |= DIR_BITS[dir];
-    });
-
-    // Remove erased direction bits from edgeMask, and check non-bug-rail constraints before folding
-    if (!bugRailEnabled) {
-      segmentEndpoints.forEach(([p1, p2]) => {
-        const c1 = cellMap.get(`${p1.x},${p1.y}`);
-        const c2 = cellMap.get(`${p2.x},${p2.y}`);
-        if (c1?.isBranch && c2?.isBranch) {
-          c1.isError = true;
-          c2.isError = true;
-        }
-      });
-
-      const branchCellsSnapshot = Array.from(cellMap.values()).filter(
-        (c) => c.isBranch && BRANCH_MASKS.has(c.solidMask)
-      );
-      branchCellsSnapshot.forEach((bc) => {
-        const offsets = BRANCH_EXTRA_ZONE_BY_MASK[bc.solidMask];
-        if (!offsets) return;
-        offsets.forEach((off) => {
-          getCell(bc.x + off.x, bc.y + off.y).branchZoneCount += 1;
-        });
-      });
-
-      cellMap.forEach((cell) => {
-        if (cell.solidMask !== 0 && (cell.edgeMask !== 0 || cell.offEdgeMask !== 0)) {
-          cell.isError = true;
-        }
-      });
-    }
-
-    cellMap.forEach((cell) => {
-      if (cell.hasErasedLine && cell.edgeMask !== 0) {
-        ALL_DIRS.forEach((d) => {
-          if (erasedStubs.has(`${cell.x},${cell.y}_${d}`)) {
-            cell.edgeMask &= ~DIR_BITS[d];
-          }
-        });
-      }
-      if ((cell.solidMask !== 0 || cell.hasErasedLine) && cell.edgeMask !== 0) {
-        cell.solidMask |= cell.edgeMask;
-        cell.edgeMask = 0;
-      }
-    });
-
-    // Detect diagonal X-crossings across grid corners when Bug Rail mode is OFF
-    if (!bugRailEnabled) {
-      type CornerState = {
-        slashCells: CellState[];
-        backslashCells: CellState[];
-      };
-      const corners = new Map<string, CornerState>();
-      const getCorner = (kx: number, ky: number): CornerState => {
-        const key = `${kx},${ky}`;
-        let c = corners.get(key);
-        if (!c) {
-          c = { slashCells: [], backslashCells: [] };
-          corners.set(key, c);
-        }
-        return c;
-      };
-
-      cellMap.forEach((cell) => {
-        const mask = cell.solidMask | cell.edgeMask | cell.offEdgeMask;
-        if (mask === 0) return;
-        if ((mask & 2) !== 0) getCorner(cell.x, cell.y).slashCells.push(cell);           // NE
-        if ((mask & 32) !== 0) getCorner(cell.x - 1, cell.y - 1).slashCells.push(cell);  // SW
-        if ((mask & 8) !== 0) getCorner(cell.x, cell.y - 1).backslashCells.push(cell);   // SE
-        if ((mask & 128) !== 0) getCorner(cell.x - 1, cell.y).backslashCells.push(cell); // NW
-      });
-
-      corners.forEach((corner) => {
-        if (corner.slashCells.length > 0 && corner.backslashCells.length > 0) {
-          corner.slashCells.forEach((c) => {
-            c.isError = true;
-          });
-          corner.backslashCells.forEach((c) => {
-            c.isError = true;
-          });
-        }
-      });
+      ctx.restore();
     }
 
     // 4. Draw Tiles on Canvas
@@ -1616,8 +1959,205 @@ export default function App() {
       });
     }
 
-    // 6. Active Drawing Mode Anchor & Warp Preview Overlays
-    if (appMode === 'draw' && warpPreview) {
+    // 5.5 Yellow border around selected blocks & standalone parts
+    if (showActiveSelection) {
+      const selSegSet = new Set(selection.segIds);
+      const selPartSet = new Set(selection.partIds);
+      const blockSize = (GRID_SIZE * 11 / 12) * zoom;
+      const radius = 4 * zoom;
+      ctx.save();
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = Math.max(2.5, 3 * zoom);
+
+      for (const seg of drawGraph.segments) {
+        if (!selSegSet.has(seg.id) || !seg.block) continue;
+        const mid = getSegmentMidpoint(seg);
+        const mx = offset.x + mid.x * size;
+        const my = offset.y - mid.y * size;
+        ctx.beginPath();
+        ctx.roundRect(mx - blockSize / 2 - 2, my - blockSize / 2 - 2, blockSize + 4, blockSize + 4, radius + 1);
+        ctx.stroke();
+      }
+
+      if (bugRailEnabled) {
+        for (const part of drawGraph.standaloneParts || []) {
+          if (!selPartSet.has(part.id)) continue;
+          const px = offset.x + part.pos.x * size;
+          const py = offset.y - part.pos.y * size;
+          ctx.beginPath();
+          ctx.roundRect(px - blockSize / 2 - 2, py - blockSize / 2 - 2, blockSize + 4, blockSize + 4, radius + 1);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    // 6. Active Drawing Mode Anchor, Selection Rectangle & Warp Preview Overlays
+    if (rectSelectPreview) {
+      const minX = Math.min(rectSelectPreview.start.x, rectSelectPreview.current.x);
+      const maxX = Math.max(rectSelectPreview.start.x, rectSelectPreview.current.x);
+      const minY = Math.min(rectSelectPreview.start.y, rectSelectPreview.current.y);
+      const maxY = Math.max(rectSelectPreview.start.y, rectSelectPreview.current.y);
+      const left = offset.x + (minX - 0.5) * size;
+      const top = offset.y - (maxY + 0.5) * size;
+      const w = (maxX - minX + 1) * size;
+      const h = (maxY - minY + 1) * size;
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.18)';
+      ctx.fillRect(left, top, w, h);
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = Math.max(2.5, 3 * zoom);
+      ctx.strokeRect(left + 1.5, top + 1.5, w - 3, h - 3);
+      ctx.restore();
+    } else if (multiWarpPreview) {
+      const { mode, srcSegs, srcParts, previewSegs, previewParts, isValid } = multiWarpPreview;
+      const strokeColor = isValid ? '#facc15' : '#ef4444';
+      const fillTint = isValid ? 'rgba(250, 204, 21, 0.22)' : 'rgba(239, 68, 68, 0.22)';
+      const blockSize = (GRID_SIZE * 11 / 12) * zoom;
+      const radius = 4 * zoom;
+
+      ctx.save();
+      // Dashed white outline on source items when moving
+      if (mode === 'move') {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
+        ctx.lineWidth = Math.max(3, 4.5 * zoom);
+        ctx.setLineDash([6 * zoom, 4 * zoom]);
+        for (const s of srcSegs) {
+          const sp1x = offset.x + s.p1.x * size;
+          const sp1y = offset.y - s.p1.y * size;
+          const sp2x = offset.x + s.p2.x * size;
+          const sp2y = offset.y - s.p2.y * size;
+          ctx.beginPath();
+          ctx.moveTo(sp1x, sp1y);
+          if (s.curve) {
+            const scg = getCurveGeometry(s.p1, s.p2, s.curve);
+            if (scg) {
+              ctx.quadraticCurveTo(
+                offset.x + scg.ctrlX * size,
+                offset.y - scg.ctrlY * size,
+                sp2x,
+                sp2y
+              );
+            } else {
+              ctx.lineTo(sp2x, sp2y);
+            }
+          } else {
+            ctx.lineTo(sp2x, sp2y);
+          }
+          ctx.stroke();
+        }
+        ctx.setLineDash([5 * zoom, 3 * zoom]);
+        ctx.lineWidth = Math.max(2, 2.5 * zoom);
+        for (const sp of srcParts) {
+          const ox = offset.x + sp.pos.x * size - blockSize / 2;
+          const oy = offset.y - sp.pos.y * size - blockSize / 2;
+          ctx.beginPath();
+          ctx.roundRect(ox, oy, blockSize, blockSize, radius);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+      }
+
+      // Destination preview tracks
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = Math.max(3, 4 * zoom);
+      ctx.lineCap = 'round';
+      for (const seg of previewSegs) {
+        const np1x = offset.x + seg.p1.x * size;
+        const np1y = offset.y - seg.p1.y * size;
+        const np2x = offset.x + seg.p2.x * size;
+        const np2y = offset.y - seg.p2.y * size;
+        ctx.beginPath();
+        ctx.moveTo(np1x, np1y);
+        if (seg.curve) {
+          const ncg = getCurveGeometry(seg.p1, seg.p2, seg.curve);
+          if (ncg) {
+            ctx.quadraticCurveTo(
+              offset.x + ncg.ctrlX * size,
+              offset.y - ncg.ctrlY * size,
+              np2x,
+              np2y
+            );
+          } else {
+            ctx.lineTo(np2x, np2y);
+          }
+        } else {
+          ctx.lineTo(np2x, np2y);
+        }
+        ctx.stroke();
+      }
+
+      // Destination node highlight boxes (deduplicated)
+      const drawnNodes = new Set<string>();
+      const drawDestBox = (gx: number, gy: number) => {
+        const key = `${gx},${gy}`;
+        if (drawnNodes.has(key)) return;
+        drawnNodes.add(key);
+        const left = offset.x + (gx - 0.5) * size;
+        const top = offset.y - (gy + 0.5) * size;
+        ctx.fillStyle = fillTint;
+        ctx.fillRect(left, top, size, size);
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = Math.max(2, 2.5 * zoom);
+        ctx.strokeRect(left + 1.25, top + 1.25, size - 2.5, size - 2.5);
+      };
+
+      for (const seg of previewSegs) {
+        drawDestBox(seg.p1.x, seg.p1.y);
+        drawDestBox(seg.p2.x, seg.p2.y);
+      }
+
+      // Destination preview blocks on segments & standalone parts
+      const drawPreviewPart = (pos: Vector, dir: Direction, prefix?: string) => {
+        const px = offset.x + pos.x * size;
+        const py = offset.y - pos.y * size;
+        const dv = DIR_VECTORS[dir] || { x: 0.5, y: 0 };
+        const angle = Math.atan2(-dv.y, dv.x);
+        const previewPrefixes =
+          prefix && prefix !== 'N' && !usedPrefixes.includes(prefix)
+            ? [...usedPrefixes, prefix].sort()
+            : usedPrefixes;
+
+        ctx.save();
+        ctx.globalAlpha = 0.85;
+        ctx.translate(px, py);
+        ctx.fillStyle = getBlockColor(prefix, previewPrefixes);
+        ctx.beginPath();
+        ctx.roundRect(-blockSize / 2, -blockSize / 2, blockSize, blockSize, radius);
+        ctx.fill();
+
+        ctx.save();
+        ctx.rotate(angle);
+        const arrowLen = blockSize * 0.6;
+        ctx.fillStyle = '#facc15';
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 1.5 * zoom;
+        ctx.beginPath();
+        ctx.moveTo(-arrowLen / 2, -arrowLen / 4);
+        ctx.lineTo(arrowLen / 6, -arrowLen / 4);
+        ctx.lineTo(arrowLen / 6, -arrowLen / 2);
+        ctx.lineTo(arrowLen / 2, 0);
+        ctx.lineTo(arrowLen / 6, arrowLen / 2);
+        ctx.lineTo(arrowLen / 6, arrowLen / 4);
+        ctx.lineTo(-arrowLen / 2, arrowLen / 4);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+        ctx.restore();
+      };
+
+      for (const seg of previewSegs) {
+        if (!seg.block) continue;
+        drawPreviewPart(getSegmentMidpoint(seg), getBlockDirection(seg), seg.block.prefix);
+      }
+      for (const part of previewParts) {
+        drawPreviewPart(part.pos, part.dir, part.prefix);
+        drawDestBox(part.pos.x, part.pos.y);
+      }
+      ctx.restore();
+    } else if (warpPreview) {
       const { srcSeg, newP1, newP2, curve, isValid } = warpPreview;
       const strokeColor = isValid ? '#facc15' : '#ef4444';
       const fillTint = isValid ? 'rgba(250, 204, 21, 0.22)' : 'rgba(239, 68, 68, 0.22)';
@@ -1690,7 +2230,7 @@ export default function App() {
       drawEndpointBox(newP1.x, newP1.y);
       drawEndpointBox(newP2.x, newP2.y);
       ctx.restore();
-    } else if (appMode === 'draw' && partWarpPreview) {
+    } else if (partWarpPreview) {
       const { origPos, previewPos, previewDir, prefix, isValid } = partWarpPreview;
       const strokeColor = isValid ? '#facc15' : '#ef4444';
       const fillTint = isValid ? 'rgba(250, 204, 21, 0.22)' : 'rgba(239, 68, 68, 0.22)';
@@ -1756,7 +2296,7 @@ export default function App() {
       ctx.lineWidth = Math.max(2.5, 3 * zoom);
       ctx.strokeRect(boxLeft + 1.5, boxTop + 1.5, size - 3, size - 3);
       ctx.restore();
-    } else if (appMode === 'draw' && drawOverlayPos) {
+    } else if (drawOverlayPos) {
       const cx = offset.x + drawOverlayPos.x * size;
       const cy = offset.y - drawOverlayPos.y * size;
       ctx.save();
@@ -1773,7 +2313,7 @@ export default function App() {
       ctx.restore();
     }
 
-  }, [paths, standaloneParts, origin, zoom, offset, usedPrefixes, mapMode, canvasSize, tilesReady, scaleLevel, bugRailEnabled, appMode, drawOverlayPos, warpPreview, partWarpPreview]);
+  }, [cellMap, paths, standaloneParts, origin, zoom, offset, usedPrefixes, mapMode, canvasSize, tilesReady, scaleLevel, bugRailEnabled, drawGraph, selection, rectSelectPreview, multiWarpPreview, drawOverlayPos, warpPreview, partWarpPreview]);
 
   // --- Drawing Mode Actions ---
 
@@ -1790,65 +2330,121 @@ export default function App() {
     };
   }, []);
 
-  const pushUndoSnapshot = (snapshot: DrawGraph) => {
-    setUndoStack((prev) => [...prev.slice(-(MAX_UNDO - 1)), cloneGraph(snapshot)]);
+  const syncUnlockedLettersFromGraph = (graph: DrawGraph) => {
+    let maxLetterIdx = 1;
+    graph.segments.forEach((s) => {
+      if (s.block?.prefix && s.block.prefix.length === 1) {
+        const codePoint = s.block.prefix.charCodeAt(0);
+        if (codePoint >= 65 && codePoint <= 90) {
+          maxLetterIdx = Math.max(maxLetterIdx, codePoint - 64);
+        }
+      }
+    });
+    (graph.standaloneParts || []).forEach((p) => {
+      if (p.prefix && p.prefix.length === 1) {
+        const codePoint = p.prefix.charCodeAt(0);
+        if (codePoint >= 65 && codePoint <= 90) {
+          maxLetterIdx = Math.max(maxLetterIdx, codePoint - 64);
+        }
+      }
+    });
+    setUnlockedPartCount((prev) => Math.max(prev, maxLetterIdx));
   };
 
-  const applyNewGraph = (nextGraph: DrawGraph, recordSnapshot?: DrawGraph) => {
-    if (recordSnapshot) {
-      pushUndoSnapshot(recordSnapshot);
-    }
+  const pushUndoEntry = (entry: UndoEntry) => {
+    setUndoStack((prev) => [
+      ...prev.slice(-(MAX_UNDO - 1)),
+      { code: entry.code, graph: cloneGraph(entry.graph) },
+    ]);
+  };
+
+  const applyNewGraph = (
+    nextGraph: DrawGraph,
+    recordSnapshot?: DrawGraph,
+    recordCode?: string
+  ) => {
+    const nextCode = graphToNVS(nextGraph);
+    const parsed = parseAndNormalizeNVS(nextCode, mapMode, bugRailEnabled);
     setDrawGraph(nextGraph);
-    setCode(graphToNVS(nextGraph));
+    setCode(nextCode);
+    setCodeHighlight(null);
+
+    if (parsed.visualSignature !== committedCheckpointRef.current.sig && recordSnapshot) {
+      pushUndoEntry({
+        code: recordCode ?? committedCheckpointRef.current.code,
+        graph: recordSnapshot,
+      });
+    }
+    committedCheckpointRef.current = {
+      code: nextCode,
+      graph: cloneGraph(nextGraph),
+      sig: parsed.visualSignature,
+    };
   };
 
-  const handleSwitchAppMode = (nextMode: 'decode' | 'draw') => {
-    if (nextMode === appMode) return;
+  const handleCodeChange = (nextCode: string) => {
     clearLongPressTimer();
     setLongPressMenu(null);
     setDrawOverlayPos(null);
+    setRectSelectPreview(null);
+    setMultiWarpPreview(null);
     setWarpPreview(null);
     setPartWarpPreview(null);
+    setCodeHighlight(null);
+    lastTapRef.current = null;
     drawSessionRef.current = null;
     warpSessionRef.current = null;
     partWarpSessionRef.current = null;
+    rectSelectSessionRef.current = null;
+    multiWarpSessionRef.current = null;
     eraseSessionRef.current = null;
 
-    if (nextMode === 'draw') {
-      const imported = pathsToDrawGraph(paths, standaloneParts);
-      let maxLetterIdx = 1;
-      imported.segments.forEach((s) => {
-        if (s.block?.prefix && s.block.prefix.length === 1) {
-          const codePoint = s.block.prefix.charCodeAt(0);
-          if (codePoint >= 65 && codePoint <= 90) {
-            maxLetterIdx = Math.max(maxLetterIdx, codePoint - 64);
-          }
-        }
+    setCode(nextCode);
+    const parsed = parseAndNormalizeNVS(nextCode, mapMode, bugRailEnabled);
+    if (parsed.visualSignature !== committedCheckpointRef.current.sig) {
+      const nextGraph = pathsToDrawGraph(parsed.paths, parsed.standaloneParts, {
+        bugRailEnabled,
       });
-      imported.standaloneParts.forEach((p) => {
-        if (p.prefix && p.prefix.length === 1) {
-          const codePoint = p.prefix.charCodeAt(0);
-          if (codePoint >= 65 && codePoint <= 90) {
-            maxLetterIdx = Math.max(maxLetterIdx, codePoint - 64);
-          }
-        }
+      pushUndoEntry({
+        code: committedCheckpointRef.current.code,
+        graph: committedCheckpointRef.current.graph,
       });
-      setUnlockedPartCount((prev) => Math.max(prev, maxLetterIdx));
-      setDrawGraph(imported);
-      setUndoStack([]);
-      setDrawTool('draw');
+      committedCheckpointRef.current = {
+        code: nextCode,
+        graph: cloneGraph(nextGraph),
+        sig: parsed.visualSignature,
+      };
+      setDrawGraph(nextGraph);
+      setSelection({ segIds: [], partIds: [] });
+      syncUnlockedLettersFromGraph(nextGraph);
     }
-    setAppMode(nextMode);
+  };
+
+  const syncOnBugRailEnabled = () => {
+    const parsed = parseAndNormalizeNVS(code, mapMode, true);
+    const nextGraph = pathsToDrawGraph(parsed.paths, parsed.standaloneParts, {
+      bugRailEnabled: true,
+    });
+    setDrawGraph(nextGraph);
+    setCodeHighlight(null);
+    syncUnlockedLettersFromGraph(nextGraph);
+    committedCheckpointRef.current = {
+      code,
+      graph: cloneGraph(nextGraph),
+      sig: parsed.visualSignature,
+    };
   };
 
   const handleToggleBugRail = () => {
     if (!bugRailUnlocked) {
       setBugRailUnlocked(true);
       setBugRailEnabled(true);
+      syncOnBugRailEnabled();
       return;
     }
     if (!bugRailEnabled) {
       setBugRailEnabled(true);
+      syncOnBugRailEnabled();
       return;
     }
     setShowDisableBugRailConfirm(true);
@@ -1861,26 +2457,30 @@ export default function App() {
     if (longPressMenu?.target.type === 'standalone-part-menu') {
       setLongPressMenu(null);
     }
+    setSelection((prev) => ({ ...prev, partIds: [] }));
+    setRectSelectPreview(null);
+    setMultiWarpPreview(null);
+    setCodeHighlight(null);
+    lastTapRef.current = null;
+    rectSelectSessionRef.current = null;
+    multiWarpSessionRef.current = null;
 
-    const cleanedGraph = sanitizeGraph({
-      ...drawGraph,
-      standaloneParts: [],
-    });
+    const cleanedCode = stripBugFeaturesFromNVS(code);
+    const parsed = parseAndNormalizeNVS(cleanedCode, mapMode, false);
+    const cleanedGraph = pathsToDrawGraph(parsed.paths, [], { bugRailEnabled: false });
     setDrawGraph(cleanedGraph);
+    setCode(cleanedCode);
     setUndoStack((prev) =>
-      prev.map((snap) =>
-        sanitizeGraph({
-          ...snap,
-          standaloneParts: [],
-        })
-      )
+      prev.map((entry) => ({
+        code: stripBugFeaturesFromNVS(entry.code),
+        graph: stripBugFeaturesFromGraph(entry.graph),
+      }))
     );
-
-    if (appMode === 'draw') {
-      setCode(graphToNVS(cleanedGraph));
-    } else {
-      setCode((prevCode) => stripBugFeaturesFromNVS(prevCode));
-    }
+    committedCheckpointRef.current = {
+      code: cleanedCode,
+      graph: cloneGraph(cleanedGraph),
+      sig: parsed.visualSignature,
+    };
   };
 
   const handleUndo = () => {
@@ -1888,25 +2488,54 @@ export default function App() {
     clearLongPressTimer();
     setLongPressMenu(null);
     setDrawOverlayPos(null);
+    setSelection({ segIds: [], partIds: [] });
+    setRectSelectPreview(null);
+    setMultiWarpPreview(null);
     setWarpPreview(null);
     setPartWarpPreview(null);
+    setCodeHighlight(null);
+    lastTapRef.current = null;
+    rectSelectSessionRef.current = null;
+    multiWarpSessionRef.current = null;
     const prev = undoStack[undoStack.length - 1];
     setUndoStack((s) => s.slice(0, -1));
-    setDrawGraph(prev);
-    setCode(graphToNVS(prev));
+    const parsed = parseAndNormalizeNVS(prev.code, mapMode, bugRailEnabled);
+    setDrawGraph(prev.graph);
+    setCode(prev.code);
+    syncUnlockedLettersFromGraph(prev.graph);
+    committedCheckpointRef.current = {
+      code: prev.code,
+      graph: cloneGraph(prev.graph),
+      sig: parsed.visualSignature,
+    };
   };
 
   const handleResetDraw = () => {
     clearLongPressTimer();
     setLongPressMenu(null);
     setDrawOverlayPos(null);
+    setSelection({ segIds: [], partIds: [] });
+    setRectSelectPreview(null);
+    setMultiWarpPreview(null);
     setWarpPreview(null);
     setPartWarpPreview(null);
-    if (drawGraph.segments.length > 0 || (drawGraph.standaloneParts?.length || 0) > 0) {
-      pushUndoSnapshot(drawGraph);
+    setCodeHighlight(null);
+    lastTapRef.current = null;
+    rectSelectSessionRef.current = null;
+    multiWarpSessionRef.current = null;
+    if (committedCheckpointRef.current.sig !== EMPTY_RENDER_SIG) {
+      pushUndoEntry({
+        code: committedCheckpointRef.current.code,
+        graph: committedCheckpointRef.current.graph,
+      });
     }
     setDrawGraph(EMPTY_GRAPH);
     setCode('');
+    committedCheckpointRef.current = {
+      code: '',
+      graph: EMPTY_GRAPH,
+      sig: EMPTY_RENDER_SIG,
+    };
   };
 
   const handleCopyCode = async () => {
@@ -1978,23 +2607,42 @@ export default function App() {
     if (performance.now() - longPressMenu.openedAt < 240) return;
     const target = longPressMenu.target;
     if (target.type === 'segment-menu') {
-      const candidate = sanitizeGraph({
-        ...drawGraph,
-        segments: drawGraph.segments.map((s) => {
-          if (s.id !== target.segId) return s;
-          return curve === 'straight'
-            ? canonicalSegment(s.p1, s.p2, undefined, s.block)
-            : canonicalSegment(s.p1, s.p2, curve, s.block);
-        }),
-      });
-      if (
-        validateGraph(candidate, mapBounds, {
-          bugRailEnabled,
-          boundsCheckSegIds: new Set([target.segId]),
-          focusSegIds: new Set([target.segId]),
-        })
-      ) {
-        applyNewGraph(candidate, drawGraph);
+      const targetSeg = drawGraph.segments.find((s) => s.id === target.segId);
+      if (targetSeg) {
+        const updatedSeg =
+          curve === 'straight'
+            ? canonicalSegment(
+                targetSeg.p1,
+                targetSeg.p2,
+                undefined,
+                targetSeg.block,
+                getSegmentStubAttrs(targetSeg)
+              )
+            : canonicalSegment(
+                targetSeg.p1,
+                targetSeg.p2,
+                curve,
+                targetSeg.block,
+                getSegmentStubAttrs(targetSeg)
+              );
+        const hasDup = drawGraph.segments.some(
+          (s) => s.id !== target.segId && s.id === updatedSeg.id
+        );
+        if (!hasDup) {
+          const candidate = sanitizeGraph({
+            ...drawGraph,
+            segments: drawGraph.segments.map((s) => (s.id === target.segId ? updatedSeg : s)),
+          });
+          if (
+            validateGraph(candidate, mapBounds, {
+              bugRailEnabled,
+              boundsCheckSegIds: new Set([updatedSeg.id]),
+              focusSegIds: new Set([updatedSeg.id]),
+            })
+          ) {
+            applyNewGraph(candidate, drawGraph);
+          }
+        }
       }
     } else if (target.type === 'corner-curve' && curve !== 'straight') {
       const newSeg = canonicalSegment(target.p1, target.p2, curve);
@@ -2048,7 +2696,8 @@ export default function App() {
     origDir: Direction,
     prefix: string | undefined,
     dx: number,
-    dy: number
+    dy: number,
+    options: { disallowBlockOverwrite?: boolean } = {}
   ) => {
     if (dx === 0 && dy === 0) {
       return {
@@ -2062,9 +2711,23 @@ export default function App() {
     const rawNewPos = { x: origPos.x + dx, y: origPos.y + dy };
     const snapSeg = findSnapSegmentForPart(baseGraph, rawNewPos);
     if (snapSeg) {
+      if (options.disallowBlockOverwrite && snapSeg.block) {
+        return {
+          previewPos: getSegmentMidpoint(snapSeg),
+          previewDir: origDir,
+          candidate: null as DrawGraph | null,
+          isValid: false,
+        };
+      }
       const towardEnd = computeBlockTowardEndForDir(snapSeg, origDir);
       const nextBlock = { ...(prefix ? { prefix } : {}), towardEnd };
-      const nextSeg = canonicalSegment(snapSeg.p1, snapSeg.p2, snapSeg.curve, nextBlock);
+      const nextSeg = canonicalSegment(
+        snapSeg.p1,
+        snapSeg.p2,
+        snapSeg.curve,
+        nextBlock,
+        getSegmentStubAttrs(snapSeg)
+      );
       const candidate = sanitizeGraph({
         ...baseGraph,
         segments: baseGraph.segments.map((s) => (s.id === snapSeg.id ? nextSeg : s)),
@@ -2118,6 +2781,40 @@ export default function App() {
     };
   };
 
+  const isPointerOnSelection = (
+    graph: DrawGraph,
+    sel: { segIds: string[]; partIds: string[] },
+    gx: number,
+    gy: number,
+    bugRailOn: boolean
+  ): boolean => {
+    if (sel.segIds.length === 0 && sel.partIds.length === 0) return false;
+    if (bugRailOn && sel.partIds.length > 0) {
+      const partIdSet = new Set(sel.partIds);
+      for (const p of graph.standaloneParts || []) {
+        if (
+          partIdSet.has(p.id) &&
+          Math.abs(gx - p.pos.x) <= 0.56 &&
+          Math.abs(gy - p.pos.y) <= 0.56
+        ) {
+          return true;
+        }
+      }
+    }
+    if (sel.segIds.length > 0) {
+      const segIdSet = new Set(sel.segIds);
+      for (const seg of graph.segments) {
+        if (!segIdSet.has(seg.id)) continue;
+        if (distToCurveSegment(gx, gy, seg) <= 0.55) return true;
+        if (seg.block) {
+          const mid = getSegmentMidpoint(seg);
+          if (Math.abs(gx - mid.x) <= 0.56 && Math.abs(gy - mid.y) <= 0.56) return true;
+        }
+      }
+    }
+    return false;
+  };
+
   // --- Interaction ---
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -2127,18 +2824,47 @@ export default function App() {
     if (pointersRef.current.size === 2) {
       clearLongPressTimer();
       setDrawOverlayPos(null);
+      setRectSelectPreview(null);
+      setMultiWarpPreview(null);
       setWarpPreview(null);
       setPartWarpPreview(null);
       if (drawSessionRef.current?.didMutate) {
-        pushUndoSnapshot(drawSessionRef.current.snapshot);
+        const ds = drawSessionRef.current;
+        const curCode = graphToNVS(ds.currentGraph);
+        const curSig = parseAndNormalizeNVS(curCode, mapMode, bugRailEnabled).visualSignature;
+        if (curSig !== committedCheckpointRef.current.sig) {
+          pushUndoEntry({ code: ds.snapshotCode, graph: ds.snapshot });
+          committedCheckpointRef.current = {
+            code: curCode,
+            graph: cloneGraph(ds.currentGraph),
+            sig: curSig,
+          };
+        } else {
+          setDrawGraph(ds.snapshot);
+          setCode(ds.snapshotCode);
+        }
       }
       if (eraseSessionRef.current?.didErase) {
-        pushUndoSnapshot(eraseSessionRef.current.snapshot);
+        const es = eraseSessionRef.current;
+        const curCode = graphToNVS(es.currentGraph);
+        const curSig = parseAndNormalizeNVS(curCode, mapMode, bugRailEnabled).visualSignature;
+        if (curSig !== committedCheckpointRef.current.sig) {
+          pushUndoEntry({ code: es.snapshotCode, graph: es.snapshot });
+          committedCheckpointRef.current = {
+            code: curCode,
+            graph: cloneGraph(es.currentGraph),
+            sig: curSig,
+          };
+        }
       }
       drawSessionRef.current = null;
       warpSessionRef.current = null;
       partWarpSessionRef.current = null;
+      rectSelectSessionRef.current = null;
+      multiWarpSessionRef.current = null;
       eraseSessionRef.current = null;
+      panTapRef.current = null;
+      emptyTapRef.current = null;
       activePointerIdRef.current = null;
       setIsDragging(false);
 
@@ -2155,7 +2881,6 @@ export default function App() {
     if (pointersRef.current.size > 2) return;
 
     const isPanAction =
-      appMode === 'decode' ||
       drawTool === 'move' ||
       (e.pointerType === 'mouse' && (e.button === 1 || e.button === 2));
 
@@ -2167,6 +2892,15 @@ export default function App() {
       setIsDragging(true);
       setLongPressMenu(null);
       dragStart.current = { x: e.clientX - offset.x, y: e.clientY - offset.y };
+      panTapRef.current =
+        drawTool === 'move' && (e.pointerType !== 'mouse' || e.button === 0)
+          ? {
+              pointerId: e.pointerId,
+              button: e.button,
+              startClient: { x: e.clientX, y: e.clientY },
+              moved: false,
+            }
+          : null;
       return;
     }
 
@@ -2185,25 +2919,36 @@ export default function App() {
       const erasedStandaloneIds = new Set<string>();
       const erasedStandalonePosKeys = new Set<string>();
 
-      const standaloneHit = bugRailEnabled
-        ? findStandalonePartAt(current, coords.gx, coords.gy, 0.52)
-        : null;
-      if (standaloneHit) {
-        current = removeStandalonePartById(current, standaloneHit.id);
-        erasedStandaloneIds.add(standaloneHit.id);
-        erasedStandalonePosKeys.add(posKey(standaloneHit.pos.x, standaloneHit.pos.y));
+      const hasSelection = selection.segIds.length > 0 || selection.partIds.length > 0;
+      let pendingSelection: { segIds: string[]; partIds: string[] } | null = null;
+      if (hasSelection && isPointerOnSelection(current, selection, coords.gx, coords.gy, bugRailEnabled)) {
+        current = removeSelectedItems(current, selection.segIds, selection.partIds);
+        setSelection({ segIds: [], partIds: [] });
         didErase = true;
       } else {
-        const blockHit = findBlockSegmentAt(current, coords.gx, coords.gy, 0.52);
-        if (blockHit) {
-          current = removeSegmentBlock(current, blockHit.id);
-          erasedBlockSegIds.add(blockHit.id);
+        if (hasSelection) {
+          pendingSelection = selection;
+        }
+        const standaloneHit = bugRailEnabled
+          ? findStandalonePartAt(current, coords.gx, coords.gy, 0.52)
+          : null;
+        if (standaloneHit) {
+          current = removeStandalonePartById(current, standaloneHit.id);
+          erasedStandaloneIds.add(standaloneHit.id);
+          erasedStandalonePosKeys.add(posKey(standaloneHit.pos.x, standaloneHit.pos.y));
           didErase = true;
         } else {
-          const hit = findHitSegment(current, coords.gx, coords.gy, 0.52);
-          if (hit) {
-            current = removeSegmentById(current, hit.id);
+          const blockHit = findBlockSegmentAt(current, coords.gx, coords.gy, 0.52);
+          if (blockHit) {
+            current = removeSegmentBlock(current, blockHit.id);
+            erasedBlockSegIds.add(blockHit.id);
             didErase = true;
+          } else {
+            const hit = findHitSegment(current, coords.gx, coords.gy, 0.52);
+            if (hit) {
+              current = removeSegmentById(current, hit.id);
+              didErase = true;
+            }
           }
         }
       }
@@ -2215,9 +2960,11 @@ export default function App() {
       eraseSessionRef.current = {
         pointerId: e.pointerId,
         prevGrid: { x: coords.gx, y: coords.gy },
+        snapshotCode: committedCheckpointRef.current.code,
         snapshot,
         currentGraph: current,
         didErase,
+        pendingSelection,
         erasedBlockSegIds,
         erasedStandaloneIds,
         erasedStandalonePosKeys,
@@ -2225,7 +2972,194 @@ export default function App() {
       return;
     }
 
+    if (drawTool === 'select') {
+      if (
+        (selection.segIds.length > 0 || selection.partIds.length > 0) &&
+        isPointerOnSelection(drawGraph, selection, coords.gx, coords.gy, bugRailEnabled)
+      ) {
+        const segIdSet = new Set(selection.segIds);
+        const partIdSet = new Set(selection.partIds);
+        const srcSegs = drawGraph.segments.filter((s) => segIdSet.has(s.id));
+        const srcParts = bugRailEnabled
+          ? (drawGraph.standaloneParts || []).filter((p) => partIdSet.has(p.id))
+          : [];
+        multiWarpSessionRef.current = {
+          pointerId: e.pointerId,
+          mode: 'move',
+          moved: false,
+          startClient: { x: e.clientX, y: e.clientY },
+          segIds: selection.segIds,
+          partIds: selection.partIds,
+          srcSegs,
+          srcParts,
+          grabGrid: { x: coords.gx, y: coords.gy },
+          snapshot: cloneGraph(drawGraph),
+          dx: 0,
+          dy: 0,
+          candidate: null,
+          isValid: true,
+          nextSegIds: selection.segIds,
+          nextPartIds: selection.partIds,
+        };
+        return;
+      }
+
+      const sx = Math.max(mapBounds.minX, Math.min(mapBounds.maxX, Math.round(coords.gx)));
+      const sy = Math.max(mapBounds.minY, Math.min(mapBounds.maxY, Math.round(coords.gy)));
+      const startGrid = { x: sx, y: sy };
+      rectSelectSessionRef.current = {
+        pointerId: e.pointerId,
+        startClient: { x: e.clientX, y: e.clientY },
+        startGrid,
+        currentGrid: startGrid,
+        moved: false,
+      };
+      setRectSelectPreview({ start: startGrid, current: startGrid });
+      return;
+    }
+
+    if (drawTool === 'copy') {
+      const hasSelection = selection.segIds.length > 0 || selection.partIds.length > 0;
+      if (
+        hasSelection &&
+        isPointerOnSelection(drawGraph, selection, coords.gx, coords.gy, bugRailEnabled)
+      ) {
+        const segIdSet = new Set(selection.segIds);
+        const partIdSet = new Set(selection.partIds);
+        const srcSegs = drawGraph.segments.filter((s) => segIdSet.has(s.id));
+        const srcParts = bugRailEnabled
+          ? (drawGraph.standaloneParts || []).filter((p) => partIdSet.has(p.id))
+          : [];
+        multiWarpSessionRef.current = {
+          pointerId: e.pointerId,
+          mode: 'copy',
+          moved: false,
+          startClient: { x: e.clientX, y: e.clientY },
+          segIds: selection.segIds,
+          partIds: selection.partIds,
+          srcSegs,
+          srcParts,
+          grabGrid: { x: coords.gx, y: coords.gy },
+          snapshot: cloneGraph(drawGraph),
+          dx: 0,
+          dy: 0,
+          candidate: null,
+          isValid: true,
+          nextSegIds: selection.segIds,
+          nextPartIds: selection.partIds,
+        };
+        return;
+      }
+
+      if (hasSelection) {
+        setSelection({ segIds: [], partIds: [] });
+      }
+
+      // Single-item copy (parts > rails) without deleting original
+      const standaloneHit = bugRailEnabled
+        ? findStandalonePartAt(drawGraph, coords.gx, coords.gy, 0.52)
+        : null;
+      const blockHit = findBlockSegmentAt(drawGraph, coords.gx, coords.gy, 0.52);
+      let grabbedPart:
+        | { kind: 'standalone'; part: StandalonePart }
+        | { kind: 'rail-block'; seg: DrawSegment }
+        | null = null;
+      if (standaloneHit && blockHit) {
+        const dStandalone = Math.hypot(coords.gx - standaloneHit.pos.x, coords.gy - standaloneHit.pos.y);
+        const blockMid = getSegmentMidpoint(blockHit);
+        const dBlock = Math.hypot(coords.gx - blockMid.x, coords.gy - blockMid.y);
+        grabbedPart =
+          dStandalone <= dBlock
+            ? { kind: 'standalone', part: standaloneHit }
+            : { kind: 'rail-block', seg: blockHit };
+      } else if (standaloneHit) {
+        grabbedPart = { kind: 'standalone', part: standaloneHit };
+      } else if (blockHit) {
+        grabbedPart = { kind: 'rail-block', seg: blockHit };
+      }
+
+      if (grabbedPart) {
+        const origPos =
+          grabbedPart.kind === 'standalone'
+            ? { x: grabbedPart.part.pos.x, y: grabbedPart.part.pos.y }
+            : getSegmentMidpoint(grabbedPart.seg);
+        const origDir =
+          grabbedPart.kind === 'standalone'
+            ? grabbedPart.part.dir
+            : getBlockDirection(grabbedPart.seg);
+        const prefix =
+          grabbedPart.kind === 'standalone'
+            ? grabbedPart.part.prefix
+            : grabbedPart.seg.block?.prefix;
+        const snapshot = cloneGraph(drawGraph);
+        partWarpSessionRef.current = {
+          pointerId: e.pointerId,
+          mode: 'copy',
+          moved: false,
+          startClient: { x: e.clientX, y: e.clientY },
+          origPos,
+          origDir,
+          prefix,
+          grabGrid: { x: coords.gx, y: coords.gy },
+          snapshot,
+          baseGraph: cloneGraph(snapshot),
+          dx: 0,
+          dy: 0,
+          candidate: null,
+          isValid: true,
+        };
+        return;
+      }
+
+      const railHit = findHitSegment(drawGraph, coords.gx, coords.gy, 0.55);
+      if (railHit) {
+        const snapshot = cloneGraph(drawGraph);
+        const masks = computeNodeMasks(snapshot.segments);
+        const openSet = new Set(snapshot.openNodes);
+        const k1 = posKey(railHit.p1.x, railHit.p1.y);
+        const k2 = posKey(railHit.p2.x, railHit.p2.y);
+        const p1SegCount = snapshot.segments.filter(
+          (s) =>
+            (s.p1.x === railHit.p1.x && s.p1.y === railHit.p1.y) ||
+            (s.p2.x === railHit.p1.x && s.p2.y === railHit.p1.y)
+        ).length;
+        const p2SegCount = snapshot.segments.filter(
+          (s) =>
+            (s.p1.x === railHit.p2.x && s.p1.y === railHit.p2.y) ||
+            (s.p2.x === railHit.p2.x && s.p2.y === railHit.p2.y)
+        ).length;
+
+        warpSessionRef.current = {
+          pointerId: e.pointerId,
+          mode: 'copy',
+          moved: false,
+          startClient: { x: e.clientX, y: e.clientY },
+          srcSeg: railHit,
+          grabGrid: { x: coords.gx, y: coords.gy },
+          snapshot,
+          baseGraph: cloneGraph(snapshot),
+          carryP1Open:
+            p1SegCount === 1 && !snapshot.branches[k1] && openSet.has(k1) && (masks.get(k1) || 0) > 0,
+          carryP2Open:
+            p2SegCount === 1 && !snapshot.branches[k2] && openSet.has(k2) && (masks.get(k2) || 0) > 0,
+          dx: 0,
+          dy: 0,
+          candidate: null,
+          isValid: true,
+        };
+      } else {
+        emptyTapRef.current = {
+          pointerId: e.pointerId,
+          startClient: { x: e.clientX, y: e.clientY },
+        };
+      }
+      return;
+    }
+
     // drawTool === 'draw' — Priority: parts (standalone / rail-mounted) > rail nodes/segments
+    if (selection.segIds.length > 0 || selection.partIds.length > 0) {
+      setSelection({ segIds: [], partIds: [] });
+    }
     const standaloneHit = bugRailEnabled
       ? findStandalonePartAt(drawGraph, coords.gx, coords.gy, 0.52)
       : null;
@@ -2268,6 +3202,7 @@ export default function App() {
       moved: false,
       longPressTriggered: false,
       didMutate: false,
+      snapshotCode: committedCheckpointRef.current.code,
       snapshot,
       currentGraph: current,
       backStack: [],
@@ -2312,14 +3247,22 @@ export default function App() {
     }
 
     if (isDragging && activePointerIdRef.current === e.pointerId) {
+      if (panTapRef.current && panTapRef.current.pointerId === e.pointerId && !panTapRef.current.moved) {
+        const pxDist = Math.hypot(
+          e.clientX - panTapRef.current.startClient.x,
+          e.clientY - panTapRef.current.startClient.y
+        );
+        const moveThreshold = e.pointerType === 'mouse' ? 6 : 10;
+        if (pxDist > moveThreshold) {
+          panTapRef.current.moved = true;
+        }
+      }
       updateClampedOffset(
         e.clientX - dragStart.current.x,
         e.clientY - dragStart.current.y
       );
       return;
     }
-
-    if (appMode !== 'draw') return;
 
     const coords = clientToGrid(e.clientX, e.clientY);
     if (!coords) return;
@@ -2335,6 +3278,21 @@ export default function App() {
       for (let i = 1; i <= samples; i++) {
         const sx = session.prevGrid.x + (dx * i) / samples;
         const sy = session.prevGrid.y + (dy * i) / samples;
+        if (
+          session.pendingSelection &&
+          isPointerOnSelection(session.currentGraph, session.pendingSelection, sx, sy, bugRailEnabled)
+        ) {
+          session.currentGraph = removeSelectedItems(
+            session.currentGraph,
+            session.pendingSelection.segIds,
+            session.pendingSelection.partIds
+          );
+          session.pendingSelection = null;
+          setSelection({ segIds: [], partIds: [] });
+          session.didErase = true;
+          changed = true;
+          continue;
+        }
         const standaloneHit = bugRailEnabled
           ? findStandalonePartAt(session.currentGraph, sx, sy, 0.52)
           : null;
@@ -2376,12 +3334,73 @@ export default function App() {
       return;
     }
 
-    // Active part warp drag (standalone or rail-mounted)
+    // Active rectangle selection drag
+    if (rectSelectSessionRef.current && rectSelectSessionRef.current.pointerId === e.pointerId) {
+      const rs = rectSelectSessionRef.current;
+      const cx = Math.max(mapBounds.minX, Math.min(mapBounds.maxX, Math.round(coords.gx)));
+      const cy = Math.max(mapBounds.minY, Math.min(mapBounds.maxY, Math.round(coords.gy)));
+      const pxDist = Math.hypot(e.clientX - rs.startClient.x, e.clientY - rs.startClient.y);
+      const moveThreshold = e.pointerType === 'mouse' ? 8 : 12;
+      if (pxDist > moveThreshold || cx !== rs.startGrid.x || cy !== rs.startGrid.y) {
+        rs.moved = true;
+      }
+      rs.currentGrid = { x: cx, y: cy };
+      setRectSelectPreview({ start: rs.startGrid, current: rs.currentGrid });
+      return;
+    }
+
+    // Active multi-selection move or copy drag
+    if (multiWarpSessionRef.current && multiWarpSessionRef.current.pointerId === e.pointerId) {
+      const ms = multiWarpSessionRef.current;
+      if (!ms.moved) {
+        const pxDist = Math.hypot(e.clientX - ms.startClient.x, e.clientY - ms.startClient.y);
+        const moveThreshold = e.pointerType === 'mouse' ? 8 : 12;
+        if (pxDist <= moveThreshold) return;
+        ms.moved = true;
+      }
+      const dx = Math.round(coords.gx - ms.grabGrid.x);
+      const dy = Math.round(coords.gy - ms.grabGrid.y);
+      const res =
+        ms.mode === 'move'
+          ? evaluateMultiMove(ms.snapshot, ms.segIds, ms.partIds, dx, dy, mapBounds, bugRailEnabled)
+          : evaluateMultiCopy(ms.snapshot, ms.segIds, ms.partIds, dx, dy, mapBounds, bugRailEnabled);
+      ms.dx = dx;
+      ms.dy = dy;
+      ms.candidate = res.candidate;
+      ms.isValid = res.isValid;
+      ms.nextSegIds = res.nextSegIds;
+      ms.nextPartIds = res.nextPartIds;
+      setMultiWarpPreview({
+        mode: ms.mode,
+        srcSegs: ms.srcSegs,
+        srcParts: ms.srcParts,
+        previewSegs: res.previewSegs,
+        previewParts: res.previewParts,
+        isValid: res.isValid,
+      });
+      return;
+    }
+
+    // Active part warp/copy drag (standalone or rail-mounted)
     if (partWarpSessionRef.current && partWarpSessionRef.current.pointerId === e.pointerId) {
       const ws = partWarpSessionRef.current;
+      if (!ws.moved) {
+        const pxDist = Math.hypot(e.clientX - ws.startClient.x, e.clientY - ws.startClient.y);
+        const moveThreshold = e.pointerType === 'mouse' ? 8 : 12;
+        if (pxDist <= moveThreshold) return;
+        ws.moved = true;
+      }
       const dx = Math.round(coords.gx - ws.grabGrid.x);
       const dy = Math.round(coords.gy - ws.grabGrid.y);
-      const evaluated = evaluatePartWarp(ws.baseGraph, ws.origPos, ws.origDir, ws.prefix, dx, dy);
+      const evaluated = evaluatePartWarp(
+        ws.baseGraph,
+        ws.origPos,
+        ws.origDir,
+        ws.prefix,
+        dx,
+        dy,
+        { disallowBlockOverwrite: ws.mode === 'copy' && !bugRailEnabled }
+      );
       ws.dx = dx;
       ws.dy = dy;
       ws.candidate = evaluated.candidate;
@@ -2396,9 +3415,15 @@ export default function App() {
       return;
     }
 
-    // Active rail warp drag
+    // Active rail warp/copy drag
     if (warpSessionRef.current && warpSessionRef.current.pointerId === e.pointerId) {
       const ws = warpSessionRef.current;
+      if (!ws.moved) {
+        const pxDist = Math.hypot(e.clientX - ws.startClient.x, e.clientY - ws.startClient.y);
+        const moveThreshold = e.pointerType === 'mouse' ? 8 : 12;
+        if (pxDist <= moveThreshold) return;
+        ws.moved = true;
+      }
       const dx = Math.round(coords.gx - ws.grabGrid.x);
       const dy = Math.round(coords.gy - ws.grabGrid.y);
       const newP1 = { x: ws.srcSeg.p1.x + dx, y: ws.srcSeg.p1.y + dy };
@@ -2419,12 +3444,18 @@ export default function App() {
         return;
       }
 
-      const movedSeg = canonicalSegment(newP1, newP2, ws.srcSeg.curve, ws.srcSeg.block);
+      const movedSeg = canonicalSegment(
+        newP1,
+        newP2,
+        ws.srcSeg.curve,
+        ws.srcSeg.block,
+        getSegmentStubAttrs(ws.srcSeg)
+      );
       const duplicate = ws.baseGraph.segments.some((s) => s.id === movedSeg.id);
       let isValid = false;
       let candidate: DrawGraph | null = null;
 
-      if (!duplicate) {
+      if (!duplicate || (ws.mode === 'copy' && bugRailEnabled)) {
         const nextOpen = [...ws.baseGraph.openNodes];
         if (ws.carryP1Open) nextOpen.push(posKey(newP1.x, newP1.y));
         if (ws.carryP2Open) nextOpen.push(posKey(newP2.x, newP2.y));
@@ -2492,6 +3523,9 @@ export default function App() {
 
           partWarpSessionRef.current = {
             pointerId: e.pointerId,
+            mode: 'move',
+            moved: true,
+            startClient: session.startClient,
             origPos,
             origDir,
             prefix,
@@ -2538,6 +3572,9 @@ export default function App() {
 
           warpSessionRef.current = {
             pointerId: e.pointerId,
+            mode: 'move',
+            moved: true,
+            startClient: session.startClient,
             srcSeg,
             grabGrid: session.startGrid,
             snapshot: session.snapshot,
@@ -2554,7 +3591,13 @@ export default function App() {
           const dy = Math.round(coords.gy - session.startGrid.y);
           const newP1 = { x: srcSeg.p1.x + dx, y: srcSeg.p1.y + dy };
           const newP2 = { x: srcSeg.p2.x + dx, y: srcSeg.p2.y + dy };
-          const movedSeg = canonicalSegment(newP1, newP2, srcSeg.curve, srcSeg.block);
+          const movedSeg = canonicalSegment(
+            newP1,
+            newP2,
+            srcSeg.curve,
+            srcSeg.block,
+            getSegmentStubAttrs(srcSeg)
+          );
           const dup = dx !== 0 || dy !== 0 ? baseGraph.segments.some((s) => s.id === movedSeg.id) : false;
           let valid = dx === 0 && dy === 0;
           if (!dup && (dx !== 0 || dy !== 0)) {
@@ -2688,6 +3731,106 @@ export default function App() {
     }
   };
 
+  const handleNodeDoubleTap = (
+    targetGridPos: Vector,
+    overrideCode?: string,
+    overrideOffset?: Vector
+  ) => {
+    const activeCode = overrideCode ?? committedCheckpointRef.current.code;
+    const activeOffset = overrideOffset ?? totalOffset;
+    const res = expandAndLocateNVS(activeCode, targetGridPos, activeOffset);
+
+    if (res.expanded && res.nextCode !== activeCode) {
+      const parsed = parseAndNormalizeNVS(res.nextCode, mapMode, bugRailEnabled);
+      const nextGraph = pathsToDrawGraph(parsed.paths, parsed.standaloneParts, {
+        bugRailEnabled,
+      });
+      setCode(res.nextCode);
+      setDrawGraph(nextGraph);
+      committedCheckpointRef.current = {
+        code: res.nextCode,
+        graph: cloneGraph(nextGraph),
+        sig: parsed.visualSignature,
+      };
+    }
+
+    if (res.spans.length > 0) {
+      setCodeHighlight({
+        code: res.nextCode,
+        spans: res.spans,
+      });
+    } else {
+      setCodeHighlight(null);
+    }
+  };
+
+  const processCanvasTap = (
+    clientX: number,
+    clientY: number,
+    endpointAction?: {
+      endpoint: Vector;
+      runToggle: () => void;
+      snapshotBeforeTap: {
+        code: string;
+        graph: DrawGraph;
+        sig: string;
+        undoStack: UndoEntry[];
+      };
+    }
+  ) => {
+    const coords = clientToGrid(clientX, clientY);
+    if (!coords) {
+      lastTapRef.current = null;
+      setCodeHighlight(null);
+      return;
+    }
+
+    const hitNode = findAnyNodeNear(paths, drawGraph, coords.gx, coords.gy, 0.5);
+    const now = performance.now();
+    const prev = lastTapRef.current;
+    const isDoubleTap = Boolean(
+      hitNode &&
+        prev &&
+        now - prev.time <= 360 &&
+        prev.gridPos.x === hitNode.x &&
+        prev.gridPos.y === hitNode.y
+    );
+
+    if (isDoubleTap && hitNode) {
+      lastTapRef.current = null;
+      if (prev?.revertState) {
+        const rev = prev.revertState;
+        const parsedRev = parseAndNormalizeNVS(rev.code, mapMode, bugRailEnabled);
+        setUndoStack(rev.undoStack);
+        setDrawGraph(cloneGraph(rev.graph));
+        setCode(rev.code);
+        committedCheckpointRef.current = {
+          code: rev.code,
+          graph: cloneGraph(rev.graph),
+          sig: rev.sig,
+        };
+        handleNodeDoubleTap(hitNode, rev.code, parsedRev.totalOffset);
+      } else {
+        handleNodeDoubleTap(hitNode);
+      }
+      return;
+    }
+
+    setCodeHighlight(null);
+    if (endpointAction) {
+      endpointAction.runToggle();
+      lastTapRef.current = {
+        time: now,
+        gridPos: hitNode || endpointAction.endpoint,
+        revertState: endpointAction.snapshotBeforeTap,
+      };
+    } else if (hitNode) {
+      lastTapRef.current = { time: now, gridPos: hitNode };
+    } else {
+      lastTapRef.current = null;
+    }
+  };
+
   const handlePointerEnd = (e: React.PointerEvent<HTMLCanvasElement>) => {
     pointersRef.current.delete(e.pointerId);
     if (pointersRef.current.size < 2) {
@@ -2700,6 +3843,30 @@ export default function App() {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
       setIsDragging(false);
+      const pt = panTapRef.current;
+      if (pt && pt.pointerId === e.pointerId) {
+        panTapRef.current = null;
+        if (e.type === 'pointerup' && !pt.moved && (e.pointerType !== 'mouse' || pt.button === 0)) {
+          processCanvasTap(e.clientX, e.clientY);
+        }
+      }
+      return;
+    }
+
+    if (emptyTapRef.current && emptyTapRef.current.pointerId === e.pointerId) {
+      const et = emptyTapRef.current;
+      emptyTapRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      if (e.type === 'pointerup') {
+        const pxDist = Math.hypot(e.clientX - et.startClient.x, e.clientY - et.startClient.y);
+        const moveThreshold = e.pointerType === 'mouse' ? 8 : 12;
+        if (pxDist <= moveThreshold) {
+          processCanvasTap(e.clientX, e.clientY);
+        }
+      }
+      return;
     }
 
     if (eraseSessionRef.current && eraseSessionRef.current.pointerId === e.pointerId) {
@@ -2709,7 +3876,61 @@ export default function App() {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
       if (session.didErase) {
-        pushUndoSnapshot(session.snapshot);
+        setCodeHighlight(null);
+        lastTapRef.current = null;
+        const curCode = graphToNVS(session.currentGraph);
+        const curSig = parseAndNormalizeNVS(curCode, mapMode, bugRailEnabled).visualSignature;
+        if (curSig !== committedCheckpointRef.current.sig) {
+          pushUndoEntry({ code: session.snapshotCode, graph: session.snapshot });
+          committedCheckpointRef.current = {
+            code: curCode,
+            graph: cloneGraph(session.currentGraph),
+            sig: curSig,
+          };
+        }
+      }
+      return;
+    }
+
+    if (rectSelectSessionRef.current && rectSelectSessionRef.current.pointerId === e.pointerId) {
+      const rs = rectSelectSessionRef.current;
+      rectSelectSessionRef.current = null;
+      setRectSelectPreview(null);
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      if (e.type === 'pointerup') {
+        if (!rs.moved && (selection.segIds.length > 0 || selection.partIds.length > 0)) {
+          setSelection({ segIds: [], partIds: [] });
+        } else {
+          const minX = Math.min(rs.startGrid.x, rs.currentGrid.x);
+          const maxX = Math.max(rs.startGrid.x, rs.currentGrid.x);
+          const minY = Math.min(rs.startGrid.y, rs.currentGrid.y);
+          const maxY = Math.max(rs.startGrid.y, rs.currentGrid.y);
+          setSelection(selectInRect(drawGraph, minX, maxX, minY, maxY, bugRailEnabled));
+        }
+        if (!rs.moved) {
+          processCanvasTap(e.clientX, e.clientY);
+        }
+      }
+      return;
+    }
+
+    if (multiWarpSessionRef.current && multiWarpSessionRef.current.pointerId === e.pointerId) {
+      const ms = multiWarpSessionRef.current;
+      multiWarpSessionRef.current = null;
+      setMultiWarpPreview(null);
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      if (e.type === 'pointerup' && ms.moved && ms.isValid && ms.candidate && (ms.dx !== 0 || ms.dy !== 0)) {
+        lastTapRef.current = null;
+        applyNewGraph(ms.candidate, ms.snapshot);
+        if (ms.mode === 'move') {
+          setSelection({ segIds: ms.nextSegIds, partIds: ms.nextPartIds });
+        }
+      } else if (e.type === 'pointerup' && !ms.moved) {
+        processCanvasTap(e.clientX, e.clientY);
       }
       return;
     }
@@ -2721,8 +3942,11 @@ export default function App() {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
-      if (e.type === 'pointerup' && ws.isValid && ws.candidate && (ws.dx !== 0 || ws.dy !== 0)) {
+      if (e.type === 'pointerup' && ws.moved && ws.isValid && ws.candidate && (ws.dx !== 0 || ws.dy !== 0)) {
+        lastTapRef.current = null;
         applyNewGraph(ws.candidate, ws.snapshot);
+      } else if (e.type === 'pointerup' && !ws.moved) {
+        processCanvasTap(e.clientX, e.clientY);
       }
       return;
     }
@@ -2734,8 +3958,11 @@ export default function App() {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
-      if (e.type === 'pointerup' && ws.isValid && ws.candidate && (ws.dx !== 0 || ws.dy !== 0)) {
+      if (e.type === 'pointerup' && ws.moved && ws.isValid && ws.candidate && (ws.dx !== 0 || ws.dy !== 0)) {
+        lastTapRef.current = null;
         applyNewGraph(ws.candidate, ws.snapshot);
+      } else if (e.type === 'pointerup' && !ws.moved) {
+        processCanvasTap(e.clientX, e.clientY);
       }
       return;
     }
@@ -2751,12 +3978,14 @@ export default function App() {
 
       if (e.type === 'pointerup' && !session.moved && !session.longPressTriggered) {
         if (session.grabbedPart?.kind === 'standalone') {
+          lastTapRef.current = null;
           const next = rotateStandalonePartDir(
             session.currentGraph,
             session.grabbedPart.part.id
           );
           applyNewGraph(next, session.snapshot);
         } else if (session.grabbedPart?.kind === 'rail-block') {
+          lastTapRef.current = null;
           const next = toggleSegmentBlockDir(
             session.currentGraph,
             session.grabbedPart.seg.id
@@ -2764,24 +3993,49 @@ export default function App() {
           applyNewGraph(next, session.snapshot);
         } else {
           const coords = clientToGrid(e.clientX, e.clientY);
-          if (coords) {
-            const ep = findEndpointAt(session.currentGraph, coords.gx, coords.gy, 0.6);
-            if (ep) {
-              const next = toggleOpenEndpoint(session.currentGraph, ep);
-              applyNewGraph(next, session.snapshot);
-            }
+          const ep = coords
+            ? findEndpointAt(session.currentGraph, coords.gx, coords.gy, 0.6)
+            : null;
+          if (ep) {
+            const snapshotBeforeTap = {
+              code: committedCheckpointRef.current.code,
+              graph: cloneGraph(drawGraph),
+              sig: committedCheckpointRef.current.sig,
+              undoStack: undoStack,
+            };
+            processCanvasTap(e.clientX, e.clientY, {
+              endpoint: ep,
+              runToggle: () => {
+                const next = toggleOpenEndpoint(session.currentGraph, ep);
+                applyNewGraph(next, session.snapshot);
+              },
+              snapshotBeforeTap,
+            });
+          } else {
+            processCanvasTap(e.clientX, e.clientY);
           }
         }
       } else if (session.didMutate) {
-        if (graphToNVS(session.currentGraph) !== graphToNVS(session.snapshot)) {
-          pushUndoSnapshot(session.snapshot);
+        setCodeHighlight(null);
+        lastTapRef.current = null;
+        const curCode = graphToNVS(session.currentGraph);
+        const curSig = parseAndNormalizeNVS(curCode, mapMode, bugRailEnabled).visualSignature;
+        if (curSig !== committedCheckpointRef.current.sig) {
+          pushUndoEntry({ code: session.snapshotCode, graph: session.snapshot });
+          committedCheckpointRef.current = {
+            code: curCode,
+            graph: cloneGraph(session.currentGraph),
+            sig: curSig,
+          };
+        } else {
+          setDrawGraph(session.snapshot);
+          setCode(session.snapshotCode);
         }
       }
     }
   };
 
   const handleCanvasContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (appMode !== 'draw') return;
     e.preventDefault();
     if (drawTool !== 'draw') return;
     const coords = clientToGrid(e.clientX, e.clientY);
@@ -2880,160 +4134,179 @@ export default function App() {
       </header>
 
       {/* Simple Classic Toolbar */}
-      <div className="bg-white border-b border-[#9e9e9e] px-6 py-2.5 flex flex-wrap items-center justify-between gap-4 shrink-0">
-        <div className="flex flex-wrap items-center gap-4 text-xs">
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={() => handleSwitchAppMode(appMode === 'decode' ? 'draw' : 'decode')}
-              className={activeBtn}
-              title="クリックして「コード→図」と「図→コード」を切り替え"
-            >
-              {appMode === 'decode' ? '⇄ コード→図' : '⇄ 図→コード'}
-            </button>
-          </div>
+      <div className="bg-white border-b border-[#9e9e9e] px-6 py-2.5 flex flex-col gap-2 shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-4 text-xs">
 
-          {appMode === 'draw' && (
-            <>
-              <div className="flex items-center gap-1.5">
-                <button
-                  onClick={() => {
-                    setDrawTool('draw');
-                    setLongPressMenu(null);
-                  }}
-                  className={drawTool === 'draw' ? activeBtn : inactiveBtn}
-                >
-                  描く
-                </button>
-                <button
-                  onClick={() => {
-                    setDrawTool('move');
-                    setLongPressMenu(null);
-                  }}
-                  className={drawTool === 'move' ? activeBtn : inactiveBtn}
-                >
-                  移動
-                </button>
-                <button
-                  onClick={() => {
-                    setDrawTool('erase');
-                    setLongPressMenu(null);
-                  }}
-                  className={drawTool === 'erase' ? activeBtn : inactiveBtn}
-                >
-                  消しゴム
-                </button>
-              </div>
+            <div className="flex items-center gap-1.5">
+              <span className="font-bold">画面サイズ:</span>
+              <button
+                onClick={() => {
+                  if (scaleLevel === 2) applyScale(1);
+                  else if (scaleLevel === 1) applyScale(0.5);
+                }}
+                disabled={scaleLevel === 0.5}
+                className={
+                  scaleLevel === 0.5
+                    ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
+                    : inactiveBtn
+                }
+              >
+                縮小
+              </button>
+              <button
+                onClick={() => {
+                  if (scaleLevel === 0.5) applyScale(1);
+                  else if (scaleLevel === 1) applyScale(2);
+                }}
+                disabled={scaleLevel === 2}
+                className={
+                  scaleLevel === 2
+                    ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
+                    : inactiveBtn
+                }
+              >
+                拡大
+              </button>
+              <span className="text-xs text-[#333333] font-bold">
+                {scaleLevel === 1 ? '通常' : scaleLevel === 2 ? '2倍' : '半分'}
+              </span>
+            </div>
 
-              <div className="flex items-center gap-1.5">
-                <button
-                  onClick={handleUndo}
-                  disabled={undoStack.length === 0}
-                  className={
-                    undoStack.length === 0
-                      ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
-                      : inactiveBtn
-                  }
-                  title="ひとつ前に戻す（最大20回）"
-                >
-                  一つ戻る ({undoStack.length}/{MAX_UNDO})
-                </button>
-                <button
-                  onClick={handleResetDraw}
-                  disabled={drawGraph.segments.length === 0 && (drawGraph.standaloneParts?.length || 0) === 0}
-                  className={
-                    drawGraph.segments.length === 0 && (drawGraph.standaloneParts?.length || 0) === 0
-                      ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
-                      : inactiveBtn
-                  }
-                  title="配置したレールをすべて消去"
-                >
-                  リセット
-                </button>
-              </div>
-            </>
-          )}
+            <div className="flex items-center gap-1.5">
+              <span className="font-bold">向き:</span>
+              <button
+                onClick={() => setMapMode('horizontal')}
+                className={mapMode === 'horizontal' ? activeBtn : inactiveBtn}
+              >
+                →横
+              </button>
+              <button
+                onClick={() => setMapMode('vertical')}
+                className={mapMode === 'vertical' ? activeBtn : inactiveBtn}
+              >
+                ↑縦
+              </button>
+            </div>
 
-          <div className="flex items-center gap-1.5">
-            <span className="font-bold">画面サイズ:</span>
-            <button
-              onClick={() => {
-                if (scaleLevel === 2) applyScale(1);
-                else if (scaleLevel === 1) applyScale(0.5);
-              }}
-              disabled={scaleLevel === 0.5}
-              className={
-                scaleLevel === 0.5
-                  ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
-                  : inactiveBtn
-              }
-            >
-              縮小
-            </button>
-            <button
-              onClick={() => {
-                if (scaleLevel === 0.5) applyScale(1);
-                else if (scaleLevel === 1) applyScale(2);
-              }}
-              disabled={scaleLevel === 2}
-              className={
-                scaleLevel === 2
-                  ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
-                  : inactiveBtn
-              }
-            >
-              拡大
-            </button>
-            <span className="text-xs text-[#333333] font-bold">
-              {scaleLevel === 1 ? '通常' : scaleLevel === 2 ? '2倍' : '半分'}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <span className="font-bold">向き:</span>
-            <button
-              onClick={() => setMapMode('horizontal')}
-              className={mapMode === 'horizontal' ? activeBtn : inactiveBtn}
-            >
-              →横
-            </button>
-            <button
-              onClick={() => setMapMode('vertical')}
-              className={mapMode === 'vertical' ? activeBtn : inactiveBtn}
-            >
-              ↑縦
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={() => resetView(1)}
-              className={inactiveBtn}
-              title="表示位置を(1,1)・通常サイズにリセット"
-            >
-              表示リセット
-            </button>
-          </div>
-
-          {bugRailUnlocked && (
             <div className="flex items-center gap-1.5">
               <button
-                onClick={handleToggleBugRail}
-                className={bugRailEnabled ? activeBtn : inactiveBtn}
+                onClick={() => resetView(1)}
+                className={inactiveBtn}
+                title="表示位置を(1,1)・通常サイズにリセット"
               >
-                バグレール: {bugRailEnabled ? 'ON' : 'OFF'}
+                表示リセット
               </button>
+            </div>
+
+            {bugRailUnlocked && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={handleToggleBugRail}
+                  className={bugRailEnabled ? activeBtn : inactiveBtn}
+                >
+                  バグレール: {bugRailEnabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {(warning || failedTiles.length > 0) && (
+            <div className="text-xs font-bold text-red-700 bg-red-50 border border-red-400 px-3 py-1 rounded-[3px] max-w-full break-all">
+              {warning}
+              {warning && failedTiles.length > 0 ? ' / ' : ''}
+              {failedTiles.length > 0 &&
+                `画像の読み込みに失敗 (${failedTiles.length}件): ${failedTiles.slice(0, 5).join(', ')}${failedTiles.length > 5 ? ' ...' : ''}`}
             </div>
           )}
         </div>
 
-        {(warning || failedTiles.length > 0) && (
-          <div className="text-xs font-bold text-red-700 bg-red-50 border border-red-400 px-3 py-1 rounded-[3px] max-w-full break-all">
-            {warning}
-            {warning && failedTiles.length > 0 ? ' / ' : ''}
-            {failedTiles.length > 0 &&
-              `画像の読み込みに失敗 (${failedTiles.length}件): ${failedTiles.slice(0, 5).join(', ')}${failedTiles.length > 5 ? ' ...' : ''}`}
+        <div className="flex flex-wrap items-center gap-4 text-xs">
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => {
+                setDrawTool((prev) => (prev === 'draw' ? 'move' : 'draw'));
+                setSelection({ segIds: [], partIds: [] });
+                setRectSelectPreview(null);
+                setMultiWarpPreview(null);
+                setLongPressMenu(null);
+              }}
+              className={drawTool === 'draw' ? activeBtn : inactiveBtn}
+              title="ONで描く・OFFで移動"
+            >
+              描く
+            </button>
+            <button
+              onClick={() => {
+                setDrawTool((prev) => (prev === 'erase' ? 'move' : 'erase'));
+                setRectSelectPreview(null);
+                setMultiWarpPreview(null);
+                setLongPressMenu(null);
+              }}
+              className={drawTool === 'erase' ? activeBtn : inactiveBtn}
+              title="ONで消しゴム・OFFで移動"
+            >
+              消しゴム
+            </button>
+            <button
+              onClick={() => {
+                setDrawTool((prev) => (prev === 'select' ? 'move' : 'select'));
+                setRectSelectPreview(null);
+                setMultiWarpPreview(null);
+                setLongPressMenu(null);
+              }}
+              className={drawTool === 'select' ? activeBtn : inactiveBtn}
+              title="範囲を囲んで複数選択・まとめて移動（OFFで移動）"
+            >
+              複数選択
+            </button>
+            <button
+              onClick={() => {
+                setDrawTool((prev) => (prev === 'copy' ? 'move' : 'copy'));
+                setRectSelectPreview(null);
+                setMultiWarpPreview(null);
+                setLongPressMenu(null);
+              }}
+              className={drawTool === 'copy' ? activeBtn : inactiveBtn}
+              title="レールやパーツ・選択範囲を複製（OFFで移動）"
+            >
+              コピー
+            </button>
           </div>
-        )}
+
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={handleUndo}
+              disabled={undoStack.length === 0}
+              className={
+                undoStack.length === 0
+                  ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
+                  : inactiveBtn
+              }
+              title="ひとつ前に戻す（最大20回）"
+            >
+              一つ戻る ({undoStack.length}/{MAX_UNDO})
+            </button>
+            <button
+              onClick={handleResetDraw}
+              disabled={
+                !code &&
+                drawGraph.segments.length === 0 &&
+                (drawGraph.standaloneParts?.length || 0) === 0
+              }
+              className={
+                !code &&
+                drawGraph.segments.length === 0 &&
+                (drawGraph.standaloneParts?.length || 0) === 0
+                  ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
+                  : inactiveBtn
+              }
+              title="配置したレールとコードをすべて消去"
+            >
+              リセット
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* Main Content */}
@@ -3049,9 +4322,7 @@ export default function App() {
             width={canvasSize.width}
             height={canvasSize.height}
             className={`block touch-none ${
-              appMode === 'decode' || drawTool === 'move'
-                ? 'cursor-grab active:cursor-grabbing'
-                : 'cursor-crosshair'
+              drawTool === 'move' ? 'cursor-grab active:cursor-grabbing' : 'cursor-crosshair'
             }`}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
@@ -3061,7 +4332,7 @@ export default function App() {
           />
 
           {/* Black-background Long-Press Menu for Curve / Branch / Parts */}
-          {appMode === 'draw' && longPressMenu && (() => {
+          {longPressMenu && (() => {
             const placeAbove = longPressMenu.fingerY >= Math.min(175, canvasSize.height * 0.5);
             const left = Math.max(
               12,
@@ -3290,50 +4561,93 @@ export default function App() {
               <div className="flex flex-wrap items-baseline gap-3">
                 <h2 className="text-sm font-bold text-black">NVSコード</h2>
                 <span className="text-xs text-[#333333]">
-                  {appMode === 'draw'
-                    ? 'パーツ配置はレール長押しから、分岐レールはレールをY字に配置、長押しで切り替え'
-                    : bugRailEnabled
-                    ? '* 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復 / e,w,s,n,ne,nw,se,sw 半マス線・消去'
-                    : '* 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復'}
+                  {bugRailEnabled
+                    ? 'パーツ配置はレール長押し・分岐はY字長押し / * 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復 / e,w,s,n,ne,nw,se,sw 半マス線・消去'
+                    : 'パーツ配置はレール長押し・分岐はY字長押し / * 開放端 / ^ _ 曲線 / b[...] 分岐 / []^n 反復'}
                 </span>
               </div>
-              {appMode === 'draw' ? (
-                <button
-                  onClick={handleCopyCode}
-                  disabled={!code}
-                  className={
-                    !code
-                      ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
-                      : inactiveBtn
-                  }
-                >
-                  {copiedCode ? 'コピー済み' : 'コピー'}
-                </button>
-              ) : (
-                <button
-                  onClick={() => setCode('')}
-                  className={inactiveBtn}
-                >
-                  クリア
-                </button>
-              )}
+              <button
+                onClick={handleCopyCode}
+                disabled={!code}
+                className={
+                  !code
+                    ? `${classicBtn} bg-[#f5f5f5] text-[#9e9e9e] border-[#cccccc] cursor-not-allowed`
+                    : inactiveBtn
+                }
+              >
+                {copiedCode ? 'コピー済み' : 'コピー'}
+              </button>
             </div>
-            <textarea
-              value={code}
-              onChange={(e) => {
-                if (appMode === 'decode') setCode(e.target.value);
-              }}
-              readOnly={appMode === 'draw'}
-              spellCheck={false}
-              className={`h-[46px] px-6 py-2 font-mono text-sm resize-none focus:outline-none leading-snug overflow-y-auto ${
-                appMode === 'draw' ? 'bg-[#fafafa] text-black' : 'bg-white text-black'
-              }`}
-              placeholder={
-                appMode === 'draw'
-                  ? '方眼をなぞるとNVSコードが自動生成されます'
-                  : 'NVSコードを入力してください... (例: /(0,0)(2,0)(2,2)*)'
-              }
-            />
+            <div className="relative h-[46px] bg-white overflow-hidden">
+              <div
+                aria-hidden="true"
+                className="absolute inset-0 overflow-hidden pointer-events-none select-none z-0"
+              >
+                <div
+                  style={{
+                    transform: `translateY(${-textareaScrollTop}px)`,
+                    width: textareaInnerWidth ? `${textareaInnerWidth}px` : '100%',
+                  }}
+                  className="px-6 py-2 font-mono text-sm leading-snug whitespace-pre-wrap break-words text-transparent"
+                >
+                  {(() => {
+                    if (!codeHighlight || codeHighlight.code !== code || codeHighlight.spans.length === 0) {
+                      return code ? `${code} ` : null;
+                    }
+                    const sorted = [...codeHighlight.spans].sort((a, b) => a.start - b.start);
+                    const nodes: React.ReactNode[] = [];
+                    let cursor = 0;
+                    let isFirstMark = true;
+                    for (const sp of sorted) {
+                      const s = Math.max(cursor, sp.start);
+                      const e = Math.max(s, Math.min(code.length, sp.end));
+                      if (s > cursor) {
+                        nodes.push(<span key={`t_${cursor}`}>{code.slice(cursor, s)}</span>);
+                      }
+                      if (e > s) {
+                        const attachRef = isFirstMark;
+                        isFirstMark = false;
+                        nodes.push(
+                          <mark
+                            key={`m_${s}_${e}`}
+                            ref={attachRef ? firstHighlightMarkRef : undefined}
+                            className="bg-[#fef08a] text-transparent rounded-[2px]"
+                          >
+                            {code.slice(s, e)}
+                          </mark>
+                        );
+                      }
+                      cursor = e;
+                    }
+                    if (cursor < code.length) {
+                      nodes.push(<span key={`t_${cursor}`}>{code.slice(cursor)}</span>);
+                    }
+                    nodes.push(<span key="t_end"> </span>);
+                    return nodes;
+                  })()}
+                </div>
+              </div>
+              <textarea
+                ref={textareaRef}
+                value={code}
+                onChange={(e) => handleCodeChange(e.target.value)}
+                onScroll={(e) => setTextareaScrollTop(e.currentTarget.scrollTop)}
+                onKeyDown={(e) => {
+                  if (
+                    (e.ctrlKey || e.metaKey) &&
+                    !e.shiftKey &&
+                    !e.altKey &&
+                    e.key.toLowerCase() === 'z'
+                  ) {
+                    e.preventDefault();
+                    handleUndo();
+                  }
+                }}
+                spellCheck={false}
+                className="relative z-10 w-full h-full px-6 py-2 font-mono text-sm resize-none focus:outline-none leading-snug overflow-y-auto bg-transparent text-black"
+                placeholder="方眼をなぞるか、NVSコードを入力してください... (例: /(0,0)(2,0)(2,2)*)"
+              />
+            </div>
           </div>
       </main>
 

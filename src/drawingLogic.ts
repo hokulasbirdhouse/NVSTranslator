@@ -27,18 +27,38 @@ export interface StandalonePart {
   dir: Direction;
 }
 
+export interface SegmentStubAttrs {
+  erasedP1?: boolean;
+  erasedP2?: boolean;
+  addedP1Dirs?: Direction[];
+  addedP2Dirs?: Direction[];
+}
+
+export interface CustomBranch {
+  node: Vector;
+  onTarget: Vector;
+  offTarget: Vector;
+  onOpen?: boolean;
+  offOpen?: boolean;
+}
+
 export interface DrawSegment {
   id: string;
   p1: Vector;
   p2: Vector;
   curve?: 'up' | 'down';
   block?: DrawBlock;
+  erasedP1?: boolean;
+  erasedP2?: boolean;
+  addedP1Dirs?: Direction[];
+  addedP2Dirs?: Direction[];
 }
 
 export interface DrawGraph {
   segments: DrawSegment[];
   openNodes: string[];
   branches: Record<string, Direction>;
+  customBranches?: CustomBranch[];
   standaloneParts: StandalonePart[];
 }
 
@@ -206,28 +226,73 @@ export function vecToDir(dx: number, dy: number): Direction | null {
   return null;
 }
 
+export function getSegmentStubAttrs(seg: DrawSegment): SegmentStubAttrs | undefined {
+  if (
+    !seg.erasedP1 &&
+    !seg.erasedP2 &&
+    (!seg.addedP1Dirs || seg.addedP1Dirs.length === 0) &&
+    (!seg.addedP2Dirs || seg.addedP2Dirs.length === 0)
+  ) {
+    return undefined;
+  }
+  return {
+    ...(seg.erasedP1 ? { erasedP1: true } : {}),
+    ...(seg.erasedP2 ? { erasedP2: true } : {}),
+    ...(seg.addedP1Dirs && seg.addedP1Dirs.length > 0 ? { addedP1Dirs: [...seg.addedP1Dirs] } : {}),
+    ...(seg.addedP2Dirs && seg.addedP2Dirs.length > 0 ? { addedP2Dirs: [...seg.addedP2Dirs] } : {}),
+  };
+}
+
+export function getSegEndDir(seg: DrawSegment, end: 'p1' | 'p2'): Direction | null {
+  if (seg.curve) {
+    const cg = getCurveGeometry(seg.p1, seg.p2, seg.curve);
+    if (cg) return end === 'p1' ? cg.dir1 : cg.dir2;
+  }
+  const from = end === 'p1' ? seg.p1 : seg.p2;
+  const to = end === 'p1' ? seg.p2 : seg.p1;
+  return vecToDir(to.x - from.x, to.y - from.y);
+}
+
+function dedupeDirs(dirs?: Direction[]): Direction[] | undefined {
+  if (!dirs || dirs.length === 0) return undefined;
+  const out: Direction[] = [];
+  for (const d of dirs) {
+    if (!out.includes(d)) out.push(d);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export function canonicalSegment(
   a: Vector,
   b: Vector,
   curve?: 'up' | 'down',
-  block?: DrawBlock
+  block?: DrawBlock,
+  stubs?: SegmentStubAttrs
 ): DrawSegment {
   const swap = a.x > b.x || (a.x === b.x && a.y > b.y);
   const p1 = swap ? { x: b.x, y: b.y } : { x: a.x, y: a.y };
   const p2 = swap ? { x: a.x, y: a.y } : { x: b.x, y: b.y };
-  const id = `${p1.x},${p1.y}_${p2.x},${p2.y}`;
+  const id = `${p1.x},${p1.y}_${p2.x},${p2.y}${curve ? `_${curve}` : ''}`;
   const outBlock: DrawBlock | undefined = block
     ? {
         ...(block.prefix ? { prefix: block.prefix } : {}),
         towardEnd: swap ? (block.towardEnd === 'p1' ? 'p2' : 'p1') : block.towardEnd,
       }
     : undefined;
+  const erasedP1 = stubs ? (swap ? stubs.erasedP2 : stubs.erasedP1) : undefined;
+  const erasedP2 = stubs ? (swap ? stubs.erasedP1 : stubs.erasedP2) : undefined;
+  const addedP1Dirs = stubs ? dedupeDirs(swap ? stubs.addedP2Dirs : stubs.addedP1Dirs) : undefined;
+  const addedP2Dirs = stubs ? dedupeDirs(swap ? stubs.addedP1Dirs : stubs.addedP2Dirs) : undefined;
   return {
     id,
     p1,
     p2,
     ...(curve ? { curve } : {}),
     ...(outBlock ? { block: outBlock } : {}),
+    ...(erasedP1 ? { erasedP1: true } : {}),
+    ...(erasedP2 ? { erasedP2: true } : {}),
+    ...(addedP1Dirs ? { addedP1Dirs } : {}),
+    ...(addedP2Dirs ? { addedP2Dirs } : {}),
   };
 }
 
@@ -246,9 +311,20 @@ export function cloneGraph(graph: DrawGraph): DrawGraph {
             },
           }
         : {}),
+      ...(s.erasedP1 ? { erasedP1: true } : {}),
+      ...(s.erasedP2 ? { erasedP2: true } : {}),
+      ...(s.addedP1Dirs && s.addedP1Dirs.length > 0 ? { addedP1Dirs: [...s.addedP1Dirs] } : {}),
+      ...(s.addedP2Dirs && s.addedP2Dirs.length > 0 ? { addedP2Dirs: [...s.addedP2Dirs] } : {}),
     })),
     openNodes: [...graph.openNodes],
     branches: { ...graph.branches },
+    customBranches: (graph.customBranches || []).map((cb) => ({
+      node: { x: cb.node.x, y: cb.node.y },
+      onTarget: { x: cb.onTarget.x, y: cb.onTarget.y },
+      offTarget: { x: cb.offTarget.x, y: cb.offTarget.y },
+      ...(cb.onOpen ? { onOpen: true } : {}),
+      ...(cb.offOpen ? { offOpen: true } : {}),
+    })),
     standaloneParts: (graph.standaloneParts || []).map((p) => ({
       id: p.id,
       pos: { x: p.pos.x, y: p.pos.y },
@@ -262,6 +338,7 @@ export const EMPTY_GRAPH: DrawGraph = {
   segments: [],
   openNodes: [],
   branches: {},
+  customBranches: [],
   standaloneParts: [],
 };
 
@@ -395,18 +472,87 @@ export function isBranchDiagonalLeg(
   return false;
 }
 
+function computeIncidentCounts(segments: DrawSegment[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const s of segments) {
+    const k1 = posKey(s.p1.x, s.p1.y);
+    const k2 = posKey(s.p2.x, s.p2.y);
+    counts.set(k1, (counts.get(k1) || 0) + 1);
+    counts.set(k2, (counts.get(k2) || 0) + 1);
+  }
+  return counts;
+}
+
+function findBranchLegSegments(
+  segments: DrawSegment[],
+  start: Vector,
+  target: Vector
+): DrawSegment[] | null {
+  if (start.x === target.x && start.y === target.y) return null;
+  const direct = segments.find(
+    (s) =>
+      !s.curve &&
+      ((s.p1.x === start.x && s.p1.y === start.y && s.p2.x === target.x && s.p2.y === target.y) ||
+        (s.p2.x === start.x && s.p2.y === start.y && s.p1.x === target.x && s.p1.y === target.y))
+  );
+  if (direct) return [direct];
+
+  const dx = target.x - start.x;
+  const dy = target.y - start.y;
+  const adx = Math.abs(dx);
+  const ady = Math.abs(dy);
+  if (!((adx === ady || adx === 0 || ady === 0) && adx % 2 === 0 && ady % 2 === 0)) {
+    return null;
+  }
+  const steps = Math.max(adx, ady) / 2;
+  if (steps <= 0) return null;
+  const sx = dx / steps;
+  const sy = dy / steps;
+  const collected: DrawSegment[] = [];
+  let cur = start;
+  for (let i = 0; i < steps; i++) {
+    const next = { x: cur.x + sx, y: cur.y + sy };
+    const seg = segments.find(
+      (s) =>
+        !s.curve &&
+        ((s.p1.x === cur.x && s.p1.y === cur.y && s.p2.x === next.x && s.p2.y === next.y) ||
+          (s.p2.x === cur.x && s.p2.y === cur.y && s.p1.x === next.x && s.p1.y === next.y))
+    );
+    if (!seg) return null;
+    collected.push(seg);
+    cur = next;
+  }
+  return collected;
+}
+
 export function sanitizeGraph(graph: DrawGraph): DrawGraph {
   const segMap = new Map<string, DrawSegment>();
   for (const s of graph.segments) {
-    const cs = canonicalSegment(s.p1, s.p2, s.curve, s.block);
-    segMap.set(cs.id, cs);
+    const cs = canonicalSegment(s.p1, s.p2, s.curve, s.block, getSegmentStubAttrs(s));
+    const prev = segMap.get(cs.id);
+    if (prev) {
+      const mergedAddedP1 = dedupeDirs([...(prev.addedP1Dirs || []), ...(cs.addedP1Dirs || [])]);
+      const mergedAddedP2 = dedupeDirs([...(prev.addedP2Dirs || []), ...(cs.addedP2Dirs || [])]);
+      segMap.set(cs.id, {
+        ...prev,
+        ...cs,
+        block: cs.block || prev.block,
+        ...(prev.erasedP1 || cs.erasedP1 ? { erasedP1: true } : {}),
+        ...(prev.erasedP2 || cs.erasedP2 ? { erasedP2: true } : {}),
+        ...(mergedAddedP1 ? { addedP1Dirs: mergedAddedP1 } : {}),
+        ...(mergedAddedP2 ? { addedP2Dirs: mergedAddedP2 } : {}),
+      });
+    } else {
+      segMap.set(cs.id, cs);
+    }
   }
   const rawSegments = Array.from(segMap.values());
   const masks = computeNodeMasks(rawSegments);
+  const incidentCounts = computeIncidentCounts(rawSegments);
 
   const branches: Record<string, Direction> = {};
   masks.forEach((mask, key) => {
-    if (BRANCH_MASKS.has(mask)) {
+    if (BRANCH_MASKS.has(mask) && (incidentCounts.get(key) || 0) === 3) {
       const opts = BRANCH_OPTIONS_BY_MASK[mask];
       const existing = graph.branches[key];
       if (existing && opts.some((o) => o.onDir === existing)) {
@@ -417,15 +563,68 @@ export function sanitizeGraph(graph: DrawGraph): DrawGraph {
     }
   });
 
-  // Branch diagonal legs cannot hold a block in NVS
-  const segments = rawSegments.map((s) =>
-    s.block && isBranchDiagonalLeg(s, branches, masks) ? { id: s.id, p1: s.p1, p2: s.p2 } : s
-  );
+  const customBranches: CustomBranch[] = [];
+  const customBranchNodes = new Set<string>();
+  const customBranchMap = new Map<string, CustomBranch>();
+  for (const cb of graph.customBranches || []) {
+    const bKey = posKey(cb.node.x, cb.node.y);
+    if (branches[bKey] || customBranchMap.has(bKey)) continue;
+    const onLegs = findBranchLegSegments(rawSegments, cb.node, cb.onTarget);
+    const offLegs = findBranchLegSegments(rawSegments, cb.node, cb.offTarget);
+    if (!onLegs || !offLegs) continue;
+    const onKey = posKey(cb.onTarget.x, cb.onTarget.y);
+    const offKey = posKey(cb.offTarget.x, cb.offTarget.y);
+    const kept: CustomBranch = {
+      node: { x: cb.node.x, y: cb.node.y },
+      onTarget: { x: cb.onTarget.x, y: cb.onTarget.y },
+      offTarget: { x: cb.offTarget.x, y: cb.offTarget.y },
+      ...(cb.onOpen && (incidentCounts.get(onKey) || 0) === 1 ? { onOpen: true } : {}),
+      ...(cb.offOpen && (incidentCounts.get(offKey) || 0) === 1 ? { offOpen: true } : {}),
+    };
+    customBranches.push(kept);
+    customBranchNodes.add(bKey);
+    customBranchMap.set(bKey, kept);
+  }
+
+  // Branch diagonal legs cannot hold a block in NVS; added half-cell stubs only allowed on degree-1 non-branch endpoints
+  const segments = rawSegments.map((s) => {
+    const stripBlock = Boolean(s.block && isBranchDiagonalLeg(s, branches, masks));
+    const k1 = posKey(s.p1.x, s.p1.y);
+    const k2 = posKey(s.p2.x, s.p2.y);
+    const allowAddedP1 =
+      (incidentCounts.get(k1) || 0) === 1 && !branches[k1] && !customBranchNodes.has(k1);
+    const allowAddedP2 =
+      (incidentCounts.get(k2) || 0) === 1 && !branches[k2] && !customBranchNodes.has(k2);
+    const nextAddedP1 = allowAddedP1 ? dedupeDirs(s.addedP1Dirs) : undefined;
+    const nextAddedP2 = allowAddedP2 ? dedupeDirs(s.addedP2Dirs) : undefined;
+
+    if (
+      !stripBlock &&
+      nextAddedP1?.length === s.addedP1Dirs?.length &&
+      nextAddedP2?.length === s.addedP2Dirs?.length &&
+      (nextAddedP1 !== undefined) === (s.addedP1Dirs !== undefined) &&
+      (nextAddedP2 !== undefined) === (s.addedP2Dirs !== undefined)
+    ) {
+      return s;
+    }
+
+    return canonicalSegment(
+      s.p1,
+      s.p2,
+      s.curve,
+      stripBlock ? undefined : s.block,
+      {
+        ...(s.erasedP1 ? { erasedP1: true } : {}),
+        ...(s.erasedP2 ? { erasedP2: true } : {}),
+        ...(nextAddedP1 ? { addedP1Dirs: nextAddedP1 } : {}),
+        ...(nextAddedP2 ? { addedP2Dirs: nextAddedP2 } : {}),
+      }
+    );
+  });
 
   const openSet = new Set<string>();
   for (const key of graph.openNodes) {
-    const mask = masks.get(key) || 0;
-    if (countBits(mask) === 1 && !branches[key]) {
+    if ((incidentCounts.get(key) || 0) === 1 && !branches[key] && !customBranchNodes.has(key)) {
       openSet.add(key);
     }
   }
@@ -450,8 +649,17 @@ export function sanitizeGraph(graph: DrawGraph): DrawGraph {
     segments,
     openNodes: Array.from(openSet).sort(),
     branches,
+    customBranches,
     standaloneParts,
   };
+}
+
+export function stripBugFeaturesFromGraph(graph: DrawGraph): DrawGraph {
+  return sanitizeGraph({
+    ...graph,
+    segments: graph.segments.map((s) => canonicalSegment(s.p1, s.p2, s.curve, s.block)),
+    standaloneParts: [],
+  });
 }
 
 export interface ValidateOptions {
@@ -733,6 +941,26 @@ export function validateGraph(
   return true;
 }
 
+function getSegEndStubDirs(seg: DrawSegment, end: 'p1' | 'p2'): Direction[] {
+  const dirs: Direction[] = [];
+  const erased = end === 'p1' ? seg.erasedP1 : seg.erasedP2;
+  if (erased) {
+    const d = getSegEndDir(seg, end);
+    if (d) dirs.push(d);
+  }
+  const added = end === 'p1' ? seg.addedP1Dirs : seg.addedP2Dirs;
+  if (added) {
+    for (const d of added) {
+      if (!dirs.includes(d)) dirs.push(d);
+    }
+  }
+  return dirs;
+}
+
+function getSegEndSideAt(seg: DrawSegment, pos: Vector): 'p1' | 'p2' {
+  return seg.p1.x === pos.x && seg.p1.y === pos.y ? 'p1' : 'p2';
+}
+
 export function graphToNVS(graph: DrawGraph): string {
   const clean = sanitizeGraph(graph);
   const standaloneSuffix =
@@ -745,9 +973,13 @@ export function graphToNVS(graph: DrawGraph): string {
   if (clean.segments.length === 0) return standaloneSuffix;
 
   const masks = computeNodeMasks(clean.segments);
+  const incidentCounts = computeIncidentCounts(clean.segments);
   const openSet = new Set(clean.openNodes);
+  const customBranchNodes = new Set<string>(
+    (clean.customBranches || []).map((cb) => posKey(cb.node.x, cb.node.y))
+  );
 
-  // Identify branch diagonal legs (owned by b[...]) vs mainSegments
+  // Identify branch legs (owned by b[...]) vs mainSegments
   const branchSegIds = new Set<string>();
   type BranchEmit = {
     nodePos: Vector;
@@ -755,6 +987,9 @@ export function graphToNVS(graph: DrawGraph): string {
     offVec: Vector;
     onOpen: boolean;
     offOpen: boolean;
+    onDirs: Direction[];
+    offDirs: Direction[];
+    nodeDirs: Direction[];
   };
   const branchEmitMap = new Map<string, BranchEmit>();
 
@@ -785,19 +1020,83 @@ export function graphToNVS(graph: DrawGraph): string {
     branchSegIds.add(onSeg.id);
     branchSegIds.add(offSeg.id);
 
-    const onTarget =
-      onSeg.p1.x === nodePos.x && onSeg.p1.y === nodePos.y ? onSeg.p2 : onSeg.p1;
-    const offTarget =
-      offSeg.p1.x === nodePos.x && offSeg.p1.y === nodePos.y ? offSeg.p2 : offSeg.p1;
+    const onNodeSide = getSegEndSideAt(onSeg, nodePos);
+    const onTargetSide = onNodeSide === 'p1' ? 'p2' : 'p1';
+    const onTarget = onSeg[onTargetSide];
+    const offNodeSide = getSegEndSideAt(offSeg, nodePos);
+    const offTargetSide = offNodeSide === 'p1' ? 'p2' : 'p1';
+    const offTarget = offSeg[offTargetSide];
+
+    const onKey = posKey(onTarget.x, onTarget.y);
+    const offKey = posKey(offTarget.x, offTarget.y);
+    const nodeDirs = dedupeDirs([
+      ...getSegEndStubDirs(onSeg, onNodeSide),
+      ...getSegEndStubDirs(offSeg, offNodeSide),
+    ]) || [];
+    const onDirs =
+      (incidentCounts.get(onKey) || 0) === 1 ? getSegEndStubDirs(onSeg, onTargetSide) : [];
+    const offDirs =
+      (incidentCounts.get(offKey) || 0) === 1 ? getSegEndStubDirs(offSeg, offTargetSide) : [];
 
     branchEmitMap.set(nodeKey, {
       nodePos,
       onVec: { x: onTarget.x - nodePos.x, y: onTarget.y - nodePos.y },
       offVec: { x: offTarget.x - nodePos.x, y: offTarget.y - nodePos.y },
-      onOpen: openSet.has(posKey(onTarget.x, onTarget.y)),
-      offOpen: openSet.has(posKey(offTarget.x, offTarget.y)),
+      onOpen: openSet.has(onKey),
+      offOpen: openSet.has(offKey),
+      onDirs,
+      offDirs,
+      nodeDirs,
     });
   });
+
+  // Also reserve custom invalid b[...] legs entered from NVS code
+  for (const cb of clean.customBranches || []) {
+    const bKey = posKey(cb.node.x, cb.node.y);
+    if (branchEmitMap.has(bKey)) continue;
+    const onLegs = findBranchLegSegments(clean.segments, cb.node, cb.onTarget);
+    const offLegs = findBranchLegSegments(clean.segments, cb.node, cb.offTarget);
+    if (!onLegs || !offLegs) continue;
+    if (
+      onLegs.some((s) => branchSegIds.has(s.id)) ||
+      offLegs.some((s) => branchSegIds.has(s.id))
+    ) {
+      continue;
+    }
+    onLegs.forEach((s) => branchSegIds.add(s.id));
+    offLegs.forEach((s) => branchSegIds.add(s.id));
+
+    const firstOn = onLegs[0];
+    const lastOn = onLegs[onLegs.length - 1];
+    const firstOff = offLegs[0];
+    const lastOff = offLegs[offLegs.length - 1];
+
+    const onKey = posKey(cb.onTarget.x, cb.onTarget.y);
+    const offKey = posKey(cb.offTarget.x, cb.offTarget.y);
+    const nodeDirs = dedupeDirs([
+      ...getSegEndStubDirs(firstOn, getSegEndSideAt(firstOn, cb.node)),
+      ...getSegEndStubDirs(firstOff, getSegEndSideAt(firstOff, cb.node)),
+    ]) || [];
+    const onDirs =
+      (incidentCounts.get(onKey) || 0) === 1
+        ? getSegEndStubDirs(lastOn, getSegEndSideAt(lastOn, cb.onTarget))
+        : [];
+    const offDirs =
+      (incidentCounts.get(offKey) || 0) === 1
+        ? getSegEndStubDirs(lastOff, getSegEndSideAt(lastOff, cb.offTarget))
+        : [];
+
+    branchEmitMap.set(bKey, {
+      nodePos: cb.node,
+      onVec: { x: cb.onTarget.x - cb.node.x, y: cb.onTarget.y - cb.node.y },
+      offVec: { x: cb.offTarget.x - cb.node.x, y: cb.offTarget.y - cb.node.y },
+      onOpen: Boolean(cb.onOpen || openSet.has(onKey)),
+      offOpen: Boolean(cb.offOpen || openSet.has(offKey)),
+      onDirs,
+      offDirs,
+      nodeDirs,
+    });
+  }
 
   const mainSegs = clean.segments.filter((s) => !branchSegIds.has(s.id));
 
@@ -819,7 +1118,10 @@ export function graphToNVS(graph: DrawGraph): string {
 
   type WalkStep = {
     seg: DrawSegment;
+    from: Vector;
     to: Vector;
+    fromSide: 'p1' | 'p2';
+    toSide: 'p1' | 'p2';
     curve?: 'up' | 'down';
     block?: DrawBlock;
   };
@@ -874,11 +1176,19 @@ export function graphToNVS(graph: DrawGraph): string {
 
       while (nextSeg) {
         visitedSegs.add(nextSeg.id);
-        const other =
-          nextSeg.p1.x === curPos.x && nextSeg.p1.y === curPos.y
-            ? nextSeg.p2
-            : nextSeg.p1;
-        steps.push({ seg: nextSeg, to: other, curve: nextSeg.curve, block: nextSeg.block });
+        const fromSide: 'p1' | 'p2' =
+          nextSeg.p1.x === curPos.x && nextSeg.p1.y === curPos.y ? 'p1' : 'p2';
+        const toSide: 'p1' | 'p2' = fromSide === 'p1' ? 'p2' : 'p1';
+        const other = nextSeg[toSide];
+        steps.push({
+          seg: nextSeg,
+          from: { x: curPos.x, y: curPos.y },
+          to: other,
+          fromSide,
+          toSide,
+          curve: nextSeg.curve,
+          block: nextSeg.block,
+        });
         prevVec = nextSeg.curve
           ? null
           : { x: other.x - curPos.x, y: other.y - curPos.y };
@@ -909,22 +1219,32 @@ export function graphToNVS(graph: DrawGraph): string {
     const be = branchEmitMap.get(key);
     if (!be) return '';
     emittedBranchKeys.add(key);
-    const onStr = `(${be.onVec.x},${be.onVec.y})${be.onOpen ? '*' : ''}`;
-    const offStr = `(${be.offVec.x},${be.offVec.y})${be.offOpen ? '*' : ''}`;
-    return `b[${onStr}${offStr}]`;
+    const onStr = `(${be.onVec.x},${be.onVec.y})${be.onOpen ? '*' : ''}${be.onDirs.join('')}`;
+    const offStr = `(${be.offVec.x},${be.offVec.y})${be.offOpen ? '*' : ''}${be.offDirs.join('')}`;
+    return `b[${onStr}${offStr}]${be.nodeDirs.join('')}`;
   };
 
   const formatBlock = (step: WalkStep): string => {
     if (!step.block) return '';
-    const pointsForward =
-      (step.block.towardEnd === 'p2' &&
-        step.to.x === step.seg.p2.x &&
-        step.to.y === step.seg.p2.y) ||
-      (step.block.towardEnd === 'p1' &&
-        step.to.x === step.seg.p1.x &&
-        step.to.y === step.seg.p1.y);
+    const pointsForward = step.block.towardEnd === step.toSide;
     const arrow = pointsForward ? '→' : '←';
     return `${step.block.prefix || ''}${arrow}`;
+  };
+
+  // Emit non-branch erased stubs attached to branch target endpoints if they connect into a walk as well
+  const extraEndDirs = (endStep: WalkStep | undefined, nextStep: WalkStep | undefined): string => {
+    const out: Direction[] = [];
+    if (endStep) {
+      for (const d of getSegEndStubDirs(endStep.seg, endStep.toSide)) {
+        if (!out.includes(d)) out.push(d);
+      }
+    }
+    if (nextStep) {
+      for (const d of getSegEndStubDirs(nextStep.seg, nextStep.fromSide)) {
+        if (!out.includes(d)) out.push(d);
+      }
+    }
+    return out.join('');
   };
 
   const origin = walks[0].start;
@@ -935,8 +1255,16 @@ export function graphToNVS(graph: DrawGraph): string {
     const w = walks[wi];
     const startKey = posKey(w.start.x, w.start.y);
     let str = `(${w.start.x - lastEnd.x},${w.start.y - lastEnd.y})`;
-    if (openSet.has(startKey) && (deg.get(startKey) || 0) <= 1 && !branchEmitMap.has(startKey)) {
+    if (
+      openSet.has(startKey) &&
+      (incidentCounts.get(startKey) || 0) <= 1 &&
+      !branchEmitMap.has(startKey) &&
+      !customBranchNodes.has(startKey)
+    ) {
       str += '*';
+    }
+    if (w.steps.length > 0) {
+      str += getSegEndStubDirs(w.steps[0].seg, w.steps[0].fromSide).join('');
     }
     str += formatBranch(startKey);
 
@@ -952,9 +1280,16 @@ export function graphToNVS(graph: DrawGraph): string {
         str += `(${step.to.x - prev.x},${step.to.y - prev.y})`;
         const endKey = posKey(step.to.x, step.to.y);
         const isLast = i === w.steps.length - 1;
-        if (isLast && openSet.has(endKey) && (deg.get(endKey) || 0) <= 1 && !branchEmitMap.has(endKey)) {
+        if (
+          isLast &&
+          openSet.has(endKey) &&
+          (incidentCounts.get(endKey) || 0) <= 1 &&
+          !branchEmitMap.has(endKey) &&
+          !customBranchNodes.has(endKey)
+        ) {
           str += '*';
         }
+        str += extraEndDirs(step, w.steps[i + 1]);
         str += formatBranch(endKey);
         prev = step.to;
         i++;
@@ -966,7 +1301,14 @@ export function graphToNVS(graph: DrawGraph): string {
         while (j < w.steps.length) {
           const curEndKey = posKey(runEnd.x, runEnd.y);
           if (branchEmitMap.has(curEndKey) || openSet.has(curEndKey)) break;
+          const prevRunStep = w.steps[j - 1];
           const nextStep = w.steps[j];
+          if (
+            getSegEndStubDirs(prevRunStep.seg, prevRunStep.toSide).length > 0 ||
+            getSegEndStubDirs(nextStep.seg, nextStep.fromSide).length > 0
+          ) {
+            break;
+          }
           if (nextStep.curve || nextStep.block) break;
           if (nextStep.to.x - runEnd.x !== vx || nextStep.to.y - runEnd.y !== vy) break;
           runEnd = nextStep.to;
@@ -975,9 +1317,16 @@ export function graphToNVS(graph: DrawGraph): string {
         str += `(${runEnd.x - prev.x},${runEnd.y - prev.y})`;
         const endKey = posKey(runEnd.x, runEnd.y);
         const isLast = j === w.steps.length;
-        if (isLast && openSet.has(endKey) && (deg.get(endKey) || 0) <= 1 && !branchEmitMap.has(endKey)) {
+        if (
+          isLast &&
+          openSet.has(endKey) &&
+          (incidentCounts.get(endKey) || 0) <= 1 &&
+          !branchEmitMap.has(endKey) &&
+          !customBranchNodes.has(endKey)
+        ) {
           str += '*';
         }
+        str += extraEndDirs(w.steps[j - 1], w.steps[j]);
         str += formatBranch(endKey);
         prev = runEnd;
         i = j;
@@ -1001,20 +1350,39 @@ export function pathsToDrawGraph(
       branchOff?: Vector;
       branchOnOpen?: boolean;
       branchOffOpen?: boolean;
+      branchOnDirections?: Direction[];
+      branchOffDirections?: Direction[];
       hasBlock?: 'left' | 'right';
       blockPrefix?: string;
       curve?: 'up' | 'down';
+      directions?: Direction[];
     };
   }>>,
-  standaloneParts: StandalonePart[] = []
+  standaloneParts: StandalonePart[] = [],
+  options: { bugRailEnabled?: boolean } = {}
 ): DrawGraph {
+  const { bugRailEnabled = false } = options;
   const segments: DrawSegment[] = [];
   const openNodes: string[] = [];
   const branches: Record<string, Direction> = {};
+  const pendingBranches: Array<{
+    node: Vector;
+    onTarget: Vector;
+    offTarget: Vector;
+    onDir: Direction | null;
+    onOpen?: boolean;
+    offOpen?: boolean;
+  }> = [];
+  const dirAnnotations: Array<{ pos: Vector; dir: Direction; segId?: string }> = [];
 
-  const pushStraightEven = (p1: Vector, p2: Vector, blockInfo?: { hasBlock: 'left' | 'right'; blockPrefix?: string }) => {
+  const pushStraightOrArbitrary = (
+    p1: Vector,
+    p2: Vector,
+    blockInfo?: { hasBlock: 'left' | 'right'; blockPrefix?: string }
+  ): DrawSegment | undefined => {
     const dx = p2.x - p1.x;
     const dy = p2.y - p1.y;
+    if (dx === 0 && dy === 0) return undefined;
     const adx = Math.abs(dx);
     const ady = Math.abs(dy);
     if ((adx === ady || adx === 0 || ady === 0) && adx % 2 === 0 && ady % 2 === 0) {
@@ -1023,6 +1391,7 @@ export function pathsToDrawGraph(
         const sx = dx / k;
         const sy = dy / k;
         let cur = p1;
+        let firstSeg: DrawSegment | undefined;
         for (let i = 0; i < k; i++) {
           const next = { x: cur.x + sx, y: cur.y + sy };
           let block: DrawBlock | undefined;
@@ -1032,11 +1401,25 @@ export function pathsToDrawGraph(
               towardEnd: blockInfo.hasBlock === 'right' ? 'p2' : 'p1',
             };
           }
-          segments.push(canonicalSegment(cur, next, undefined, block));
+          const seg = canonicalSegment(cur, next, undefined, block);
+          segments.push(seg);
+          if (!firstSeg) firstSeg = seg;
           cur = next;
         }
+        return firstSeg;
       }
+      return undefined;
     }
+
+    const block: DrawBlock | undefined = blockInfo
+      ? {
+          ...(blockInfo.blockPrefix ? { prefix: blockInfo.blockPrefix } : {}),
+          towardEnd: blockInfo.hasBlock === 'right' ? 'p2' : 'p1',
+        }
+      : undefined;
+    const seg = canonicalSegment(p1, p2, undefined, block);
+    segments.push(seg);
+    return seg;
   };
 
   for (const path of paths) {
@@ -1045,17 +1428,37 @@ export function pathsToDrawGraph(
       if (node.attr.isOpen) {
         openNodes.push(posKey(node.pos.x, node.pos.y));
       }
+      if (bugRailEnabled && node.attr.directions) {
+        for (const d of node.attr.directions) {
+          dirAnnotations.push({ pos: { x: node.pos.x, y: node.pos.y }, dir: d });
+        }
+      }
       if (node.attr.isBranch && node.attr.branchOn && node.attr.branchOff) {
         const onDir = vecToDir(node.attr.branchOn.x, node.attr.branchOn.y);
-        if (onDir) {
-          branches[posKey(node.pos.x, node.pos.y)] = onDir;
-        }
         const vOn = { x: node.pos.x + node.attr.branchOn.x, y: node.pos.y + node.attr.branchOn.y };
         const vOff = { x: node.pos.x + node.attr.branchOff.x, y: node.pos.y + node.attr.branchOff.y };
-        pushStraightEven(node.pos, vOn);
-        pushStraightEven(node.pos, vOff);
+        pushStraightOrArbitrary(node.pos, vOn);
+        pushStraightOrArbitrary(node.pos, vOff);
         if (node.attr.branchOnOpen) openNodes.push(posKey(vOn.x, vOn.y));
         if (node.attr.branchOffOpen) openNodes.push(posKey(vOff.x, vOff.y));
+        if (bugRailEnabled && node.attr.branchOnDirections) {
+          for (const d of node.attr.branchOnDirections) {
+            dirAnnotations.push({ pos: vOn, dir: d });
+          }
+        }
+        if (bugRailEnabled && node.attr.branchOffDirections) {
+          for (const d of node.attr.branchOffDirections) {
+            dirAnnotations.push({ pos: vOff, dir: d });
+          }
+        }
+        pendingBranches.push({
+          node: { x: node.pos.x, y: node.pos.y },
+          onTarget: vOn,
+          offTarget: vOff,
+          onDir,
+          onOpen: node.attr.branchOnOpen,
+          offOpen: node.attr.branchOffOpen,
+        });
       }
 
       if (i < path.length - 1) {
@@ -1064,9 +1467,9 @@ export function pathsToDrawGraph(
           ? { hasBlock: node.attr.hasBlock, blockPrefix: node.attr.blockPrefix }
           : undefined;
         if (node.attr.curve) {
-          const adx = Math.abs(next.pos.x - node.pos.x);
-          const ady = Math.abs(next.pos.y - node.pos.y);
-          if (adx === 2 && ady === 2) {
+          const dx = next.pos.x - node.pos.x;
+          const dy = next.pos.y - node.pos.y;
+          if (dx !== 0 || dy !== 0) {
             const block: DrawBlock | undefined = blockInfo
               ? {
                   ...(blockInfo.blockPrefix ? { prefix: blockInfo.blockPrefix } : {}),
@@ -1076,13 +1479,138 @@ export function pathsToDrawGraph(
             segments.push(canonicalSegment(node.pos, next.pos, node.attr.curve, block));
           }
         } else {
-          pushStraightEven(node.pos, next.pos, blockInfo);
+          pushStraightOrArbitrary(node.pos, next.pos, blockInfo);
         }
       }
     }
   }
 
-  return sanitizeGraph({ segments, openNodes, branches, standaloneParts });
+  // Deduplicate segments first before assigning branch roles & stubs
+  const segMap = new Map<string, DrawSegment>();
+  for (const s of segments) {
+    const prev = segMap.get(s.id);
+    segMap.set(s.id, prev ? { ...prev, ...s, block: s.block || prev.block } : s);
+  }
+  const uniqueSegs = Array.from(segMap.values());
+  const masks = computeNodeMasks(uniqueSegs);
+  const incidentCounts = computeIncidentCounts(uniqueSegs);
+
+  const customBranches: CustomBranch[] = [];
+  const customBranchNodes = new Set<string>();
+  for (const pb of pendingBranches) {
+    const bKey = posKey(pb.node.x, pb.node.y);
+    const mask = masks.get(bKey) || 0;
+    const deg = incidentCounts.get(bKey) || 0;
+    const opts = BRANCH_OPTIONS_BY_MASK[mask];
+    if (
+      deg === 3 &&
+      BRANCH_MASKS.has(mask) &&
+      opts &&
+      pb.onDir &&
+      opts.some((o) => o.onDir === pb.onDir)
+    ) {
+      branches[bKey] = pb.onDir;
+    } else if (!customBranchNodes.has(bKey) && !branches[bKey]) {
+      customBranchNodes.add(bKey);
+      customBranches.push({
+        node: pb.node,
+        onTarget: pb.onTarget,
+        offTarget: pb.offTarget,
+        ...(pb.onOpen ? { onOpen: true } : {}),
+        ...(pb.offOpen ? { offOpen: true } : {}),
+      });
+    }
+  }
+
+  if (bugRailEnabled && dirAnnotations.length > 0 && uniqueSegs.length > 0) {
+    // Build existingRailStubs across all unique segments
+    const existingRailStubs = new Set<string>();
+    for (const seg of uniqueSegs) {
+      if (seg.curve) {
+        const cg = getCurveGeometry(seg.p1, seg.p2, seg.curve);
+        if (cg) {
+          if (cg.dir1) existingRailStubs.add(`${seg.p1.x},${seg.p1.y}_${cg.dir1}`);
+          if (cg.dir2) existingRailStubs.add(`${seg.p2.x},${seg.p2.y}_${cg.dir2}`);
+        } else {
+          const d1 = getSegEndDir(seg, 'p1');
+          const d2 = getSegEndDir(seg, 'p2');
+          if (d1) existingRailStubs.add(`${seg.p1.x},${seg.p1.y}_${d1}`);
+          if (d2) existingRailStubs.add(`${seg.p2.x},${seg.p2.y}_${d2}`);
+        }
+      } else {
+        const dx = seg.p2.x - seg.p1.x;
+        const dy = seg.p2.y - seg.p1.y;
+        const adx = Math.abs(dx);
+        const ady = Math.abs(dy);
+        const isAxisOrDiag = adx === 0 || ady === 0 || adx === ady;
+        const steps = Math.max(adx, ady);
+        if (steps > 0 && isAxisOrDiag) {
+          const stepX = Math.sign(dx);
+          const stepY = Math.sign(dy);
+          const fwd = vecToDir(stepX, stepY);
+          const bwd = vecToDir(-stepX, -stepY);
+          for (let s = 0; s < steps; s++) {
+            const curX = seg.p1.x + s * stepX;
+            const curY = seg.p1.y + s * stepY;
+            if (fwd) existingRailStubs.add(`${curX},${curY}_${fwd}`);
+          }
+          for (let s = 1; s <= steps; s++) {
+            const curX = seg.p1.x + s * stepX;
+            const curY = seg.p1.y + s * stepY;
+            if (bwd) existingRailStubs.add(`${curX},${curY}_${bwd}`);
+          }
+        } else if (steps > 0) {
+          const d1 = vecToDir(dx, dy);
+          const d2 = vecToDir(-dx, -dy);
+          if (d1) existingRailStubs.add(`${seg.p1.x},${seg.p1.y}_${d1}`);
+          if (d2) existingRailStubs.add(`${seg.p2.x},${seg.p2.y}_${d2}`);
+        }
+      }
+    }
+
+    for (const ann of dirAnnotations) {
+      const k = posKey(ann.pos.x, ann.pos.y);
+      const stubKey = `${k}_${ann.dir}`;
+      if (existingRailStubs.has(stubKey)) {
+        for (let idx = 0; idx < uniqueSegs.length; idx++) {
+          const seg = uniqueSegs[idx];
+          if (seg.p1.x === ann.pos.x && seg.p1.y === ann.pos.y && getSegEndDir(seg, 'p1') === ann.dir) {
+            uniqueSegs[idx] = { ...seg, erasedP1: true };
+          } else if (
+            seg.p2.x === ann.pos.x &&
+            seg.p2.y === ann.pos.y &&
+            getSegEndDir(seg, 'p2') === ann.dir
+          ) {
+            uniqueSegs[idx] = { ...seg, erasedP2: true };
+          }
+        }
+      } else if ((incidentCounts.get(k) || 0) === 1 && !branches[k] && !customBranchNodes.has(k)) {
+        const idx = uniqueSegs.findIndex(
+          (seg) =>
+            (seg.p1.x === ann.pos.x && seg.p1.y === ann.pos.y) ||
+            (seg.p2.x === ann.pos.x && seg.p2.y === ann.pos.y)
+        );
+        if (idx !== -1) {
+          const seg = uniqueSegs[idx];
+          if (seg.p1.x === ann.pos.x && seg.p1.y === ann.pos.y) {
+            const nextDirs = dedupeDirs([...(seg.addedP1Dirs || []), ann.dir]);
+            uniqueSegs[idx] = { ...seg, ...(nextDirs ? { addedP1Dirs: nextDirs } : {}) };
+          } else {
+            const nextDirs = dedupeDirs([...(seg.addedP2Dirs || []), ann.dir]);
+            uniqueSegs[idx] = { ...seg, ...(nextDirs ? { addedP2Dirs: nextDirs } : {}) };
+          }
+        }
+      }
+    }
+  }
+
+  return sanitizeGraph({
+    segments: uniqueSegs,
+    openNodes,
+    branches,
+    customBranches,
+    standaloneParts: bugRailEnabled ? standaloneParts : [],
+  });
 }
 
 // --- Hit Testing & Mutations ---
@@ -1098,7 +1626,7 @@ function distToStraightSegment(px: number, py: number, x1: number, y1: number, x
   return Math.hypot(px - projX, py - projY);
 }
 
-function distToCurveSegment(px: number, py: number, seg: DrawSegment): number {
+export function distToCurveSegment(px: number, py: number, seg: DrawSegment): number {
   if (!seg.curve) {
     return distToStraightSegment(px, py, seg.p1.x, seg.p1.y, seg.p2.x, seg.p2.y);
   }
@@ -1167,11 +1695,14 @@ export function findNodeNear(graph: DrawGraph, gx: number, gy: number, maxDist =
 }
 
 export function findEndpointAt(graph: DrawGraph, gx: number, gy: number, maxDist = 0.55): Vector | null {
-  const masks = computeNodeMasks(graph.segments);
+  const counts = computeIncidentCounts(graph.segments);
+  const customBranchNodes = new Set(
+    (graph.customBranches || []).map((cb) => posKey(cb.node.x, cb.node.y))
+  );
   let bestPos: Vector | null = null;
   let bestDist = maxDist;
-  masks.forEach((mask, key) => {
-    if (countBits(mask) !== 1 || graph.branches[key]) return;
+  counts.forEach((deg, key) => {
+    if (deg !== 1 || graph.branches[key] || customBranchNodes.has(key)) return;
     const pos = parsePosKey(key);
     const d = Math.hypot(gx - pos.x, gy - pos.y);
     if (d < bestDist) {
@@ -1318,6 +1849,20 @@ export function removeStandalonePartById(graph: DrawGraph, partId: string): Draw
   });
 }
 
+export function removeSelectedItems(
+  graph: DrawGraph,
+  segIds: string[],
+  partIds: string[]
+): DrawGraph {
+  const segSet = new Set(segIds);
+  const partSet = new Set(partIds);
+  return sanitizeGraph({
+    ...graph,
+    segments: graph.segments.filter((s) => !segSet.has(s.id)),
+    standaloneParts: (graph.standaloneParts || []).filter((p) => !partSet.has(p.id)),
+  });
+}
+
 export function rotateStandalonePartDir(graph: DrawGraph, partId: string): DrawGraph {
   return sanitizeGraph({
     ...graph,
@@ -1349,7 +1894,9 @@ export function removeSegmentBlock(graph: DrawGraph, segId: string): DrawGraph {
   return sanitizeGraph({
     ...graph,
     segments: graph.segments.map((s) =>
-      s.id === segId ? canonicalSegment(s.p1, s.p2, s.curve) : s
+      s.id === segId
+        ? canonicalSegment(s.p1, s.p2, s.curve, undefined, getSegmentStubAttrs(s))
+        : s
     ),
   });
 }
@@ -1363,7 +1910,7 @@ export function setSegmentBlockPrefix(graph: DrawGraph, segId: string, prefix: s
         prefix,
         towardEnd: s.block?.towardEnd || 'p2',
       };
-      return canonicalSegment(s.p1, s.p2, s.curve, nextBlock);
+      return canonicalSegment(s.p1, s.p2, s.curve, nextBlock, getSegmentStubAttrs(s));
     }),
   });
 }
@@ -1377,16 +1924,18 @@ export function toggleSegmentBlockDir(graph: DrawGraph, segId: string): DrawGrap
         ...(s.block.prefix ? { prefix: s.block.prefix } : {}),
         towardEnd: s.block.towardEnd === 'p2' ? 'p1' : 'p2',
       };
-      return canonicalSegment(s.p1, s.p2, s.curve, nextBlock);
+      return canonicalSegment(s.p1, s.p2, s.curve, nextBlock, getSegmentStubAttrs(s));
     }),
   });
 }
 
 export function toggleOpenEndpoint(graph: DrawGraph, pos: Vector): DrawGraph {
   const key = posKey(pos.x, pos.y);
-  const masks = computeNodeMasks(graph.segments);
-  const mask = masks.get(key) || 0;
-  if (countBits(mask) !== 1 || graph.branches[key]) return graph;
+  const counts = computeIncidentCounts(graph.segments);
+  const customBranchNodes = new Set(
+    (graph.customBranches || []).map((cb) => posKey(cb.node.x, cb.node.y))
+  );
+  if ((counts.get(key) || 0) !== 1 || graph.branches[key] || customBranchNodes.has(key)) return graph;
 
   const set = new Set(graph.openNodes);
   if (set.has(key)) set.delete(key);
@@ -1556,13 +2105,15 @@ export function findLongPressTarget(
       straightMask =
         (hitSeg.p2.x - hitSeg.p1.x) * (hitSeg.p2.y - hitSeg.p1.y) > 0 ? 34 : 136;
       const allOpts = getCurveOptionsForSegment(hitSeg.p1, hitSeg.p2);
-      const segScope = new Set([hitSeg.id]);
+      const hitStubs = getSegmentStubAttrs(hitSeg);
       curveOptions = allOpts.filter((opt) => {
-        const nextSeg = canonicalSegment(hitSeg.p1, hitSeg.p2, opt.curve, hitSeg.block);
+        const nextSeg = canonicalSegment(hitSeg.p1, hitSeg.p2, opt.curve, hitSeg.block, hitStubs);
+        if (graph.segments.some((s) => s.id !== hitSeg.id && s.id === nextSeg.id)) return false;
         const candidate = sanitizeGraph({
           ...graph,
           segments: graph.segments.map((s) => (s.id === hitSeg.id ? nextSeg : s)),
         });
+        const segScope = new Set([nextSeg.id]);
         return validateGraph(candidate, bounds, {
           bugRailEnabled,
           boundsCheckSegIds: segScope,
@@ -1570,9 +2121,11 @@ export function findLongPressTarget(
         });
       });
 
-      const straightSeg = canonicalSegment(hitSeg.p1, hitSeg.p2, undefined, hitSeg.block);
+      const straightSeg = canonicalSegment(hitSeg.p1, hitSeg.p2, undefined, hitSeg.block, hitStubs);
+      const straightScope = new Set([straightSeg.id]);
       canMakeStraight =
         Boolean(hitSeg.curve) &&
+        !graph.segments.some((s) => s.id !== hitSeg.id && s.id === straightSeg.id) &&
         validateGraph(
           sanitizeGraph({
             ...graph,
@@ -1581,8 +2134,8 @@ export function findLongPressTarget(
           bounds,
           {
             bugRailEnabled,
-            boundsCheckSegIds: segScope,
-            focusSegIds: segScope,
+            boundsCheckSegIds: straightScope,
+            focusSegIds: straightScope,
           }
         );
 
@@ -1783,3 +2336,712 @@ export function stripBugFeaturesFromNVS(nvs: string): string {
   if (cleanedPaths.length === 0) return '';
   return `${originPrefix}${cleanedPaths.join(';')}`;
 }
+
+// --- Multi-Select & Multi-Copy Logic ---
+
+export function selectInRect(
+  graph: DrawGraph,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  includeStandaloneParts: boolean
+): { segIds: string[]; partIds: string[] } {
+  const inCellRect = (x: number, y: number) =>
+    x >= minX && x <= maxX && y >= minY && y <= maxY;
+
+  const segIdSet = new Set<string>();
+  for (const seg of graph.segments) {
+    if (seg.curve) {
+      const cg = getCurveGeometry(seg.p1, seg.p2, seg.curve);
+      const cells = cg
+        ? [seg.p1, seg.p2, { x: cg.cx, y: cg.cy }, cg.adj1, cg.adj2]
+        : [seg.p1, seg.p2];
+      if (cells.some((c) => inCellRect(c.x, c.y))) {
+        segIdSet.add(seg.id);
+      }
+    } else {
+      const mid = { x: (seg.p1.x + seg.p2.x) / 2, y: (seg.p1.y + seg.p2.y) / 2 };
+      if (inCellRect(seg.p1.x, seg.p1.y) || inCellRect(seg.p2.x, seg.p2.y) || inCellRect(mid.x, mid.y)) {
+        segIdSet.add(seg.id);
+      }
+    }
+  }
+
+  // Expand Y-branches: if a branch node is in the rectangle or any of its 3 legs is selected, include all 3 legs
+  const branchEntries = Object.keys(graph.branches);
+  for (const bKey of branchEntries) {
+    const bPos = parsePosKey(bKey);
+    const incident = graph.segments.filter(
+      (s) =>
+        (s.p1.x === bPos.x && s.p1.y === bPos.y) ||
+        (s.p2.x === bPos.x && s.p2.y === bPos.y)
+    );
+    if (inCellRect(bPos.x, bPos.y) || incident.some((s) => segIdSet.has(s.id))) {
+      for (const s of incident) {
+        segIdSet.add(s.id);
+      }
+    }
+  }
+
+  for (const cb of graph.customBranches || []) {
+    const onLegs = findBranchLegSegments(graph.segments, cb.node, cb.onTarget) || [];
+    const offLegs = findBranchLegSegments(graph.segments, cb.node, cb.offTarget) || [];
+    const allLegs = [...onLegs, ...offLegs];
+    if (inCellRect(cb.node.x, cb.node.y) || allLegs.some((s) => segIdSet.has(s.id))) {
+      allLegs.forEach((s) => segIdSet.add(s.id));
+    }
+  }
+
+  const partIdSet = new Set<string>();
+  if (includeStandaloneParts) {
+    for (const part of graph.standaloneParts || []) {
+      if (
+        part.pos.x >= minX - 0.5 &&
+        part.pos.x <= maxX + 0.5 &&
+        part.pos.y >= minY - 0.5 &&
+        part.pos.y <= maxY + 0.5
+      ) {
+        partIdSet.add(part.id);
+      }
+    }
+  }
+
+  return {
+    segIds: Array.from(segIdSet),
+    partIds: Array.from(partIdSet),
+  };
+}
+
+function getSegmentOccupiedInfo(seg: DrawSegment) {
+  const nodeKeys = [posKey(seg.p1.x, seg.p1.y), posKey(seg.p2.x, seg.p2.y)];
+  if (seg.curve) {
+    const cg = getCurveGeometry(seg.p1, seg.p2, seg.curve);
+    const curveZoneKeys = cg
+      ? [
+          posKey(cg.cx, cg.cy),
+          posKey(cg.adj1.x, cg.adj1.y),
+          posKey(cg.adj2.x, cg.adj2.y),
+          posKey(cg.ctrlX, cg.ctrlY),
+        ]
+      : [];
+    return {
+      nodeKeys,
+      midKey: null as string | null,
+      curveZoneKeys,
+      slashCorners: [] as string[],
+      backslashCorners: [] as string[],
+    };
+  }
+
+  const mx = (seg.p1.x + seg.p2.x) / 2;
+  const my = (seg.p1.y + seg.p2.y) / 2;
+  const dx = seg.p2.x - seg.p1.x;
+  const dy = seg.p2.y - seg.p1.y;
+  const slashCorners: string[] = [];
+  const backslashCorners: string[] = [];
+  if (dx !== 0 && dy !== 0) {
+    const minX = Math.min(seg.p1.x, seg.p2.x);
+    const minY = Math.min(seg.p1.y, seg.p2.y);
+    if (dx * dy > 0) {
+      slashCorners.push(posKey(minX, minY), posKey(minX + 1, minY + 1));
+    } else {
+      backslashCorners.push(posKey(minX, minY + 1), posKey(minX + 1, minY));
+    }
+  }
+
+  return {
+    nodeKeys,
+    midKey: posKey(mx, my),
+    curveZoneKeys: [] as string[],
+    slashCorners,
+    backslashCorners,
+  };
+}
+
+export interface MultiTransformResult {
+  candidate: DrawGraph | null;
+  isValid: boolean;
+  previewSegs: DrawSegment[];
+  previewParts: StandalonePart[];
+  nextSegIds: string[];
+  nextPartIds: string[];
+}
+
+export function evaluateMultiMove(
+  graph: DrawGraph,
+  selectedSegIds: string[],
+  selectedPartIds: string[],
+  dx: number,
+  dy: number,
+  bounds: MapBounds,
+  bugRailEnabled: boolean
+): MultiTransformResult {
+  const segIdSet = new Set(selectedSegIds);
+  const partIdSet = new Set(selectedPartIds);
+  const selectedSegs = graph.segments.filter((s) => segIdSet.has(s.id));
+  const selectedParts = (graph.standaloneParts || []).filter((p) => partIdSet.has(p.id));
+
+  if (dx === 0 && dy === 0) {
+    return {
+      candidate: null,
+      isValid: true,
+      previewSegs: selectedSegs,
+      previewParts: selectedParts,
+      nextSegIds: selectedSegIds,
+      nextPartIds: selectedPartIds,
+    };
+  }
+
+  const movedSegs: DrawSegment[] = selectedSegs.map((s) =>
+    canonicalSegment(
+      { x: s.p1.x + dx, y: s.p1.y + dy },
+      { x: s.p2.x + dx, y: s.p2.y + dy },
+      s.curve,
+      s.block,
+      getSegmentStubAttrs(s)
+    )
+  );
+  const movedParts: StandalonePart[] = selectedParts.map((p) => ({
+    ...p,
+    pos: { x: p.pos.x + dx, y: p.pos.y + dy },
+  }));
+
+  // Bounds check on all moved segments & parts
+  for (const s of movedSegs) {
+    if (
+      s.p1.x < bounds.minX ||
+      s.p1.x > bounds.maxX ||
+      s.p1.y < bounds.minY ||
+      s.p1.y > bounds.maxY ||
+      s.p2.x < bounds.minX ||
+      s.p2.x > bounds.maxX ||
+      s.p2.y < bounds.minY ||
+      s.p2.y > bounds.maxY
+    ) {
+      return {
+        candidate: null,
+        isValid: false,
+        previewSegs: movedSegs,
+        previewParts: movedParts,
+        nextSegIds: [],
+        nextPartIds: [],
+      };
+    }
+  }
+  for (const p of movedParts) {
+    if (
+      p.pos.x < bounds.minX ||
+      p.pos.x > bounds.maxX ||
+      p.pos.y < bounds.minY ||
+      p.pos.y > bounds.maxY
+    ) {
+      return {
+        candidate: null,
+        isValid: false,
+        previewSegs: movedSegs,
+        previewParts: movedParts,
+        nextSegIds: [],
+        nextPartIds: [],
+      };
+    }
+  }
+
+  const remainingSegsInitial = graph.segments.filter((s) => !segIdSet.has(s.id));
+  const remainingPartsInitial = (graph.standaloneParts || []).filter((p) => !partIdSet.has(p.id));
+
+  // Collect moved node/zone footprints
+  const movedSegIdSet = new Set(movedSegs.map((s) => s.id));
+  const movedMasks = computeNodeMasks(movedSegs);
+  const movedNodeKeys = new Set<string>(movedMasks.keys());
+  const movedMidKeys = new Set<string>();
+  const movedCurveZoneKeys = new Set<string>();
+  const movedSlashCorners = new Set<string>();
+  const movedBackslashCorners = new Set<string>();
+
+  for (const ms of movedSegs) {
+    const info = getSegmentOccupiedInfo(ms);
+    if (info.midKey) movedMidKeys.add(info.midKey);
+    info.curveZoneKeys.forEach((zk) => movedCurveZoneKeys.add(zk));
+    info.slashCorners.forEach((ck) => movedSlashCorners.add(ck));
+    info.backslashCorners.forEach((ck) => movedBackslashCorners.add(ck));
+  }
+
+  // Carry branches whose node belonged to movedSegs (all 3 legs were moved or branch node had >=3 moved legs)
+  const movedBranches: Record<string, Direction> = {};
+  const movedBranchKeys = new Set<string>();
+  const movedBranchZoneKeys = new Set<string>();
+
+  Object.entries(graph.branches).forEach(([bKey, onDir]) => {
+    const bPos = parsePosKey(bKey);
+    const origIncident = graph.segments.filter(
+      (s) =>
+        (s.p1.x === bPos.x && s.p1.y === bPos.y) ||
+        (s.p2.x === bPos.x && s.p2.y === bPos.y)
+    );
+    if (origIncident.length > 0 && origIncident.every((s) => segIdSet.has(s.id))) {
+      const nbKey = posKey(bPos.x + dx, bPos.y + dy);
+      movedBranches[nbKey] = onDir;
+      movedBranchKeys.add(nbKey);
+      const mask = movedMasks.get(nbKey) || 0;
+      const offsets = BRANCH_EXTRA_ZONE_BY_MASK[mask];
+      if (offsets) {
+        offsets.forEach((off) => {
+          movedBranchZoneKeys.add(posKey(bPos.x + dx + off.x, bPos.y + dy + off.y));
+        });
+      }
+    }
+  });
+
+  // Carry open nodes that belonged solely to selected segments
+  const movedOpenNodes: string[] = [];
+  const openSet = new Set(graph.openNodes);
+  for (const ok of openSet) {
+    const op = parsePosKey(ok);
+    const touchesRemaining = remainingSegsInitial.some(
+      (s) => (s.p1.x === op.x && s.p1.y === op.y) || (s.p2.x === op.x && s.p2.y === op.y)
+    );
+    const touchesMovedOrig = selectedSegs.some(
+      (s) => (s.p1.x === op.x && s.p1.y === op.y) || (s.p2.x === op.x && s.p2.y === op.y)
+    );
+    if (touchesMovedOrig && !touchesRemaining) {
+      movedOpenNodes.push(posKey(op.x + dx, op.y + dy));
+    }
+  }
+
+  // Remaining branches & their extra zones (in case movedSegs intrude on a remaining branch's extra zone)
+  const remMasksInitial = computeNodeMasks(remainingSegsInitial);
+  const remBranchExtraZoneOwners = new Map<string, Set<string>>();
+  const remBranchNodeKeys = new Set<string>();
+  Object.keys(graph.branches).forEach((bKey) => {
+    const mask = remMasksInitial.get(bKey) || 0;
+    if (!BRANCH_MASKS.has(mask)) return;
+    remBranchNodeKeys.add(bKey);
+    const bPos = parsePosKey(bKey);
+    const offsets = BRANCH_EXTRA_ZONE_BY_MASK[mask] || [];
+    offsets.forEach((off) => {
+      const zk = posKey(bPos.x + off.x, bPos.y + off.y);
+      if (!remBranchExtraZoneOwners.has(zk)) remBranchExtraZoneOwners.set(zk, new Set());
+      remBranchExtraZoneOwners.get(zk)!.add(bKey);
+    });
+  });
+
+  // Check if movedSegs intrude into any remaining branch's extra zone -> those remaining branches must be cleared
+  const brokenRemBranches = new Set<string>();
+  if (!bugRailEnabled) {
+    const checkZoneIntrusion = (zk: string) => {
+      const owners = remBranchExtraZoneOwners.get(zk);
+      if (owners) owners.forEach((bk) => brokenRemBranches.add(bk));
+    };
+    movedNodeKeys.forEach(checkZoneIntrusion);
+    movedMidKeys.forEach(checkZoneIntrusion);
+    movedCurveZoneKeys.forEach(checkZoneIntrusion);
+    movedBranchZoneKeys.forEach(checkZoneIntrusion);
+  }
+
+  // Filter out conflicting remaining segments
+  let survivingRemainingSegs = remainingSegsInitial.filter((rSeg) => {
+    if (movedSegIdSet.has(rSeg.id)) return false;
+
+    const rInfo = getSegmentOccupiedInfo(rSeg);
+
+    if (bugRailEnabled) {
+      // In Bug Rail mode, overwrite segments with matching midpoint or matching curve zone
+      if (rInfo.midKey && movedMidKeys.has(rInfo.midKey)) return false;
+      if (rInfo.curveZoneKeys.some((zk) => movedCurveZoneKeys.has(zk))) return false;
+      return true;
+    }
+
+    // Normal mode: remove any remaining segment that collides with movedSegs' footprints
+    if (rInfo.nodeKeys.some((nk) => movedBranchKeys.has(nk))) return false;
+    if (rInfo.nodeKeys.some((nk) => movedMidKeys.has(nk) || movedCurveZoneKeys.has(nk) || movedBranchZoneKeys.has(nk))) {
+      return false;
+    }
+    if (
+      rInfo.midKey &&
+      (movedMidKeys.has(rInfo.midKey) ||
+        movedNodeKeys.has(rInfo.midKey) ||
+        movedCurveZoneKeys.has(rInfo.midKey) ||
+        movedBranchZoneKeys.has(rInfo.midKey))
+    ) {
+      return false;
+    }
+    if (
+      rInfo.curveZoneKeys.some(
+        (zk) =>
+          movedNodeKeys.has(zk) ||
+          movedMidKeys.has(zk) ||
+          movedCurveZoneKeys.has(zk) ||
+          movedBranchZoneKeys.has(zk)
+      )
+    ) {
+      return false;
+    }
+    if (rInfo.slashCorners.some((ck) => movedBackslashCorners.has(ck))) return false;
+    if (rInfo.backslashCorners.some((ck) => movedSlashCorners.has(ck))) return false;
+
+    // Remove legs of broken remaining branches
+    if (rInfo.nodeKeys.some((nk) => brokenRemBranches.has(nk))) return false;
+
+    // Adjacent branch check: a remaining segment connecting a remaining branch node to a moved node
+    const [rk1, rk2] = rInfo.nodeKeys;
+    if (
+      (remBranchNodeKeys.has(rk1) && movedNodeKeys.has(rk2)) ||
+      (remBranchNodeKeys.has(rk2) && movedNodeKeys.has(rk1))
+    ) {
+      return false;
+    }
+
+    return true;
+  });
+
+  // Normal mode: also resolve shared-node bitmask conflicts on surviving remaining segments
+  if (!bugRailEnabled) {
+    const badSharedNodes = new Set<string>();
+    const combinedMasks = computeNodeMasks([...movedSegs, ...survivingRemainingSegs]);
+    for (const nk of movedNodeKeys) {
+      const mask = combinedMasks.get(nk) || 0;
+      const bc = countBits(mask);
+      if (bc > 3) {
+        badSharedNodes.add(nk);
+      } else if (bc === 3 && !BRANCH_MASKS.has(mask)) {
+        badSharedNodes.add(nk);
+      } else if (bc > 0 && bc < 3 && !NORMAL_NODE_TILES[mask]) {
+        badSharedNodes.add(nk);
+      }
+    }
+    if (badSharedNodes.size > 0) {
+      survivingRemainingSegs = survivingRemainingSegs.filter((rSeg) => {
+        const rk1 = posKey(rSeg.p1.x, rSeg.p1.y);
+        const rk2 = posKey(rSeg.p2.x, rSeg.p2.y);
+        return !badSharedNodes.has(rk1) && !badSharedNodes.has(rk2);
+      });
+    }
+  }
+
+  // Overwrite remaining standalone parts that overlap movedSegs or movedParts
+  let survivingRemainingParts = remainingPartsInitial.filter((rp) => {
+    for (const mp of movedParts) {
+      if (Math.abs(rp.pos.x - mp.pos.x) < 0.5 && Math.abs(rp.pos.y - mp.pos.y) < 0.5) {
+        return false;
+      }
+    }
+    for (const ms of movedSegs) {
+      if (distToCurveSegment(rp.pos.x, rp.pos.y, ms) <= 0.52) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  const movedCustomBranches: CustomBranch[] = [];
+  const movedCustomBranchKeys = new Set<string>();
+  for (const cb of graph.customBranches || []) {
+    const onLegs = findBranchLegSegments(graph.segments, cb.node, cb.onTarget) || [];
+    const offLegs = findBranchLegSegments(graph.segments, cb.node, cb.offTarget) || [];
+    const allLegs = [...onLegs, ...offLegs];
+    if (allLegs.length > 0 && allLegs.every((s) => segIdSet.has(s.id))) {
+      const nbKey = posKey(cb.node.x + dx, cb.node.y + dy);
+      movedCustomBranchKeys.add(nbKey);
+      movedCustomBranches.push({
+        node: { x: cb.node.x + dx, y: cb.node.y + dy },
+        onTarget: { x: cb.onTarget.x + dx, y: cb.onTarget.y + dy },
+        offTarget: { x: cb.offTarget.x + dx, y: cb.offTarget.y + dy },
+        ...(cb.onOpen ? { onOpen: true } : {}),
+        ...(cb.offOpen ? { offOpen: true } : {}),
+      });
+    }
+  }
+
+  const survivingCustomBranches: CustomBranch[] = [
+    ...(graph.customBranches || []).filter(
+      (cb) => !movedCustomBranchKeys.has(posKey(cb.node.x + dx, cb.node.y + dy))
+    ),
+    ...movedCustomBranches,
+  ];
+
+  // Merge branches (preserving remaining valid branches + moved branches)
+  const mergedBranches: Record<string, Direction> = {};
+  Object.entries(graph.branches).forEach(([k, dir]) => {
+    if (!movedBranchKeys.has(k)) mergedBranches[k] = dir;
+  });
+  Object.entries(movedBranches).forEach(([k, dir]) => {
+    mergedBranches[k] = dir;
+  });
+
+  const mergedOpenNodes = [
+    ...graph.openNodes.filter((ok) => {
+      const op = parsePosKey(ok);
+      return survivingRemainingSegs.some(
+        (s) => (s.p1.x === op.x && s.p1.y === op.y) || (s.p2.x === op.x && s.p2.y === op.y)
+      );
+    }),
+    ...movedOpenNodes,
+  ];
+
+  let nextGraph = sanitizeGraph({
+    segments: [...survivingRemainingSegs, ...movedSegs],
+    openNodes: mergedOpenNodes,
+    branches: mergedBranches,
+    customBranches: survivingCustomBranches,
+    standaloneParts: survivingRemainingParts,
+  });
+
+  // Moved standalone parts: snap onto surviving eligible rail if overlapping one, else stay standalone
+  const finalStandaloneParts: StandalonePart[] = [...nextGraph.standaloneParts];
+  const nextPartIds: string[] = [];
+  const nextSegIdSet = new Set(movedSegs.map((s) => s.id));
+
+  for (const mp of movedParts) {
+    const snapSeg = findSnapSegmentForPart(nextGraph, mp.pos);
+    if (snapSeg) {
+      const towardEnd = computeBlockTowardEndForDir(snapSeg, mp.dir);
+      const nextBlock: DrawBlock = {
+        ...(mp.prefix ? { prefix: mp.prefix } : {}),
+        towardEnd,
+      };
+      const updatedSeg = canonicalSegment(
+        snapSeg.p1,
+        snapSeg.p2,
+        snapSeg.curve,
+        nextBlock,
+        getSegmentStubAttrs(snapSeg)
+      );
+      nextGraph = sanitizeGraph({
+        ...nextGraph,
+        segments: nextGraph.segments.map((s) => (s.id === snapSeg.id ? updatedSeg : s)),
+      });
+      nextSegIdSet.add(updatedSeg.id);
+    } else {
+      const newPart: StandalonePart = {
+        ...mp,
+        id: createStandalonePartId(),
+      };
+      finalStandaloneParts.push(newPart);
+      nextPartIds.push(newPart.id);
+    }
+  }
+
+  nextGraph = sanitizeGraph({
+    ...nextGraph,
+    standaloneParts: finalStandaloneParts,
+  });
+
+  const isValid = bugRailEnabled
+    ? true
+    : validateGraph(nextGraph, bounds, {
+        bugRailEnabled: false,
+        boundsCheckSegIds: nextSegIdSet,
+        focusSegIds: nextSegIdSet,
+      });
+
+  return {
+    candidate: isValid ? nextGraph : null,
+    isValid,
+    previewSegs: movedSegs,
+    previewParts: movedParts,
+    nextSegIds: Array.from(nextSegIdSet),
+    nextPartIds,
+  };
+}
+
+export function evaluateMultiCopy(
+  graph: DrawGraph,
+  selectedSegIds: string[],
+  selectedPartIds: string[],
+  dx: number,
+  dy: number,
+  bounds: MapBounds,
+  bugRailEnabled: boolean
+): MultiTransformResult {
+  const segIdSet = new Set(selectedSegIds);
+  const partIdSet = new Set(selectedPartIds);
+  const selectedSegs = graph.segments.filter((s) => segIdSet.has(s.id));
+  const selectedParts = (graph.standaloneParts || []).filter((p) => partIdSet.has(p.id));
+
+  if (dx === 0 && dy === 0) {
+    return {
+      candidate: null,
+      isValid: true,
+      previewSegs: selectedSegs,
+      previewParts: selectedParts,
+      nextSegIds: selectedSegIds,
+      nextPartIds: selectedPartIds,
+    };
+  }
+
+  const copiedSegs: DrawSegment[] = selectedSegs.map((s) =>
+    canonicalSegment(
+      { x: s.p1.x + dx, y: s.p1.y + dy },
+      { x: s.p2.x + dx, y: s.p2.y + dy },
+      s.curve,
+      s.block,
+      getSegmentStubAttrs(s)
+    )
+  );
+  const copiedParts: StandalonePart[] = selectedParts.map((p) => ({
+    ...p,
+    id: createStandalonePartId(),
+    pos: { x: p.pos.x + dx, y: p.pos.y + dy },
+  }));
+
+  for (const s of copiedSegs) {
+    if (
+      s.p1.x < bounds.minX ||
+      s.p1.x > bounds.maxX ||
+      s.p1.y < bounds.minY ||
+      s.p1.y > bounds.maxY ||
+      s.p2.x < bounds.minX ||
+      s.p2.x > bounds.maxX ||
+      s.p2.y < bounds.minY ||
+      s.p2.y > bounds.maxY
+    ) {
+      return {
+        candidate: null,
+        isValid: false,
+        previewSegs: copiedSegs,
+        previewParts: copiedParts,
+        nextSegIds: selectedSegIds,
+        nextPartIds: selectedPartIds,
+      };
+    }
+  }
+  for (const p of copiedParts) {
+    if (
+      p.pos.x < bounds.minX ||
+      p.pos.x > bounds.maxX ||
+      p.pos.y < bounds.minY ||
+      p.pos.y > bounds.maxY
+    ) {
+      return {
+        candidate: null,
+        isValid: false,
+        previewSegs: copiedSegs,
+        previewParts: copiedParts,
+        nextSegIds: selectedSegIds,
+        nextPartIds: selectedPartIds,
+      };
+    }
+  }
+
+  const existingSegIds = new Set(graph.segments.map((s) => s.id));
+  const hasDuplicateSeg = copiedSegs.some((s) => existingSegIds.has(s.id));
+  if (!bugRailEnabled && hasDuplicateSeg) {
+    return {
+      candidate: null,
+      isValid: false,
+      previewSegs: copiedSegs,
+      previewParts: copiedParts,
+      nextSegIds: selectedSegIds,
+      nextPartIds: selectedPartIds,
+    };
+  }
+
+  const copiedBranches: Record<string, Direction> = { ...graph.branches };
+  Object.entries(graph.branches).forEach(([bKey, onDir]) => {
+    const bPos = parsePosKey(bKey);
+    const origIncident = graph.segments.filter(
+      (s) =>
+        (s.p1.x === bPos.x && s.p1.y === bPos.y) ||
+        (s.p2.x === bPos.x && s.p2.y === bPos.y)
+    );
+    if (origIncident.length > 0 && origIncident.every((s) => segIdSet.has(s.id))) {
+      copiedBranches[posKey(bPos.x + dx, bPos.y + dy)] = onDir;
+    }
+  });
+
+  const copiedOpenNodes: string[] = [...graph.openNodes];
+  const openSet = new Set(graph.openNodes);
+  for (const ok of openSet) {
+    const op = parsePosKey(ok);
+    const touchesSelected = selectedSegs.some(
+      (s) => (s.p1.x === op.x && s.p1.y === op.y) || (s.p2.x === op.x && s.p2.y === op.y)
+    );
+    if (touchesSelected) {
+      copiedOpenNodes.push(posKey(op.x + dx, op.y + dy));
+    }
+  }
+
+  const copiedSegIdSet = new Set(copiedSegs.map((s) => s.id));
+
+  const copiedCustomBranches: CustomBranch[] = [...(graph.customBranches || [])];
+  for (const cb of graph.customBranches || []) {
+    const onLegs = findBranchLegSegments(graph.segments, cb.node, cb.onTarget) || [];
+    const offLegs = findBranchLegSegments(graph.segments, cb.node, cb.offTarget) || [];
+    const allLegs = [...onLegs, ...offLegs];
+    if (allLegs.length > 0 && allLegs.every((s) => segIdSet.has(s.id))) {
+      copiedCustomBranches.push({
+        node: { x: cb.node.x + dx, y: cb.node.y + dy },
+        onTarget: { x: cb.onTarget.x + dx, y: cb.onTarget.y + dy },
+        offTarget: { x: cb.offTarget.x + dx, y: cb.offTarget.y + dy },
+        ...(cb.onOpen ? { onOpen: true } : {}),
+        ...(cb.offOpen ? { offOpen: true } : {}),
+      });
+    }
+  }
+
+  let nextGraph = sanitizeGraph({
+    segments: [...graph.segments, ...copiedSegs],
+    openNodes: copiedOpenNodes,
+    branches: copiedBranches,
+    customBranches: copiedCustomBranches,
+    standaloneParts: graph.standaloneParts,
+  });
+
+  const finalStandaloneParts: StandalonePart[] = [...nextGraph.standaloneParts];
+  for (const cp of copiedParts) {
+    const snapSeg = findSnapSegmentForPart(nextGraph, cp.pos);
+    if (snapSeg) {
+      const towardEnd = computeBlockTowardEndForDir(snapSeg, cp.dir);
+      const nextBlock: DrawBlock = {
+        ...(cp.prefix ? { prefix: cp.prefix } : {}),
+        towardEnd,
+      };
+      const updatedSeg = canonicalSegment(
+        snapSeg.p1,
+        snapSeg.p2,
+        snapSeg.curve,
+        nextBlock,
+        getSegmentStubAttrs(snapSeg)
+      );
+      nextGraph = sanitizeGraph({
+        ...nextGraph,
+        segments: nextGraph.segments.map((s) => (s.id === snapSeg.id ? updatedSeg : s)),
+      });
+    } else if (bugRailEnabled) {
+      finalStandaloneParts.push(cp);
+    } else {
+      return {
+        candidate: null,
+        isValid: false,
+        previewSegs: copiedSegs,
+        previewParts: copiedParts,
+        nextSegIds: selectedSegIds,
+        nextPartIds: selectedPartIds,
+      };
+    }
+  }
+
+  nextGraph = sanitizeGraph({
+    ...nextGraph,
+    standaloneParts: finalStandaloneParts,
+  });
+
+  const isValid = bugRailEnabled
+    ? true
+    : validateGraph(nextGraph, bounds, {
+        bugRailEnabled: false,
+        boundsCheckSegIds: copiedSegIdSet,
+        focusSegIds: copiedSegIdSet,
+      });
+
+  return {
+    candidate: isValid ? nextGraph : null,
+    isValid,
+    previewSegs: copiedSegs,
+    previewParts: copiedParts,
+    nextSegIds: selectedSegIds,
+    nextPartIds: selectedPartIds,
+  };
+}
+
