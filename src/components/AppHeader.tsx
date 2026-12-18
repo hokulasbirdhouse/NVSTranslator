@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Lock, Unlock } from 'lucide-react';
 
 const APP_TITLE = 'NVS翻訳ツール';
-const APP_DESCRIPTION = 'NVSコード、配線図の相互翻訳ツール。/v1.0.3';
+const APP_DESCRIPTION = 'NVSコード、配線図の相互翻訳ツール。/v1.1.1';
 
 const CLASSIC_BTN =
   'px-2.5 py-1 text-xs border border-[#767676] rounded-[3px] whitespace-nowrap shrink-0 cursor-pointer transition-colors';
