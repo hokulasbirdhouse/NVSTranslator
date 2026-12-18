@@ -1,8 +1,7 @@
-import {
-  DrawGraph,
-  Vector,
-  isStandaloneSectionText,
-} from './drawingLogic';
+import { DrawGraph, Vector } from './types';
+import { isStandaloneSectionText } from './nvsCodec';
+
+// --- Public Types ---
 
 export interface CodeHighlightSpan {
   start: number;
@@ -15,9 +14,152 @@ export interface ExpandLocateResult {
   spans: CodeHighlightSpan[];
 }
 
+// --- Public API ---
+
+/**
+ * Expands any repetition (`[...]^n`) or multi-step straight vector (`(±2k,0)`, `(0,±2k)`, `(±2k,±2k)`)
+ * in `code` that covers `targetGridPos`, then returns all raw character spans matching `targetGridPos`.
+ */
+export function expandAndLocateNVS(
+  code: string,
+  targetGridPos: Vector,
+  totalOffset: Vector
+): ExpandLocateResult {
+  const targetRaw: Vector = {
+    x: targetGridPos.x - totalOffset.x,
+    y: targetGridPos.y - totalOffset.y,
+  };
+
+  let working = code;
+  let expanded = false;
+
+  // Pass 1: expand `[...]^n` repetitions covering targetRaw
+  const scan1 = scanNVSStructure(working);
+  const repReplacements: Array<{ start: number; end: number; text: string }> = [];
+  for (const rep of scan1.reps) {
+    if (rep.count > 0 && rep.count <= MAX_REP_EXPAND && rep.visited.some((p) => posEquals(p, targetRaw))) {
+      repReplacements.push({
+        start: rep.rawStart,
+        end: rep.rawEnd,
+        text: rep.subContent.repeat(rep.count),
+      });
+    }
+  }
+  if (repReplacements.length > 0) {
+    working = applyRawReplacements(working, repReplacements);
+    expanded = true;
+  }
+
+  // Pass 2: expand multi-step straight vectors `(±2k, ...)` only when an omitted intermediate node matches targetRaw
+  const scan2 = scanNVSStructure(working);
+  const straightReplacements: Array<{ start: number; end: number; text: string }> = [];
+  for (const ms of scan2.multiStraights) {
+    if (ms.visited.slice(0, -1).some((p) => posEquals(p, targetRaw))) {
+      const unit = `(${ms.stepX},${ms.stepY})`;
+      straightReplacements.push({
+        start: ms.rawStart,
+        end: ms.rawEnd,
+        text: unit.repeat(ms.k),
+      });
+    }
+  }
+  if (straightReplacements.length > 0) {
+    working = applyRawReplacements(working, straightReplacements);
+    expanded = true;
+  }
+
+  // Pass 3: collect all matching coordinate spans on the final expanded code
+  const scanFinal = expanded ? scanNVSStructure(working) : scan2;
+  const spans: CodeHighlightSpan[] = [];
+  for (const nc of scanFinal.nodeCoords) {
+    if (posEquals(nc.pos, targetRaw)) {
+      spans.push({ start: nc.rawStart, end: nc.rawEnd });
+    }
+  }
+
+  return {
+    nextCode: working,
+    expanded,
+    spans,
+  };
+}
+
+export function findAnyNodeNear(
+  paths: Array<Array<{
+    pos: Vector;
+    attr: {
+      isBranch?: boolean;
+      branchOn?: Vector;
+      branchOff?: Vector;
+    };
+  }>>,
+  graph: DrawGraph,
+  gx: number,
+  gy: number,
+  threshold: number = 0.5
+): Vector | null {
+  let best: Vector | null = null;
+  let bestDist = threshold;
+
+  const check = (p: Vector) => {
+    const d = Math.hypot(gx - p.x, gy - p.y);
+    if (d <= bestDist) {
+      bestDist = d;
+      best = { x: p.x, y: p.y };
+    }
+  };
+
+  for (const seg of graph.segments) {
+    check(seg.p1);
+    check(seg.p2);
+  }
+  for (const path of paths) {
+    for (const node of path) {
+      check(node.pos);
+      if (node.attr.isBranch) {
+        if (node.attr.branchOn) {
+          check({ x: node.pos.x + node.attr.branchOn.x, y: node.pos.y + node.attr.branchOn.y });
+        }
+        if (node.attr.branchOff) {
+          check({ x: node.pos.x + node.attr.branchOff.x, y: node.pos.y + node.attr.branchOff.y });
+        }
+      }
+    }
+  }
+
+  return best;
+}
+
+// --- Internal Structure Scanner & Helpers ---
+
+const MAX_REP_EXPAND = 500;
+
 interface CleanMapping {
   clean: string;
   cleanToRaw: number[];
+}
+
+interface ScannedRep {
+  rawStart: number;
+  rawEnd: number;
+  subContent: string;
+  count: number;
+  visited: Vector[];
+}
+
+interface ScannedMultiStraight {
+  rawStart: number;
+  rawEnd: number;
+  stepX: number;
+  stepY: number;
+  k: number;
+  visited: Vector[];
+}
+
+interface ScannedNodeCoord {
+  rawStart: number;
+  rawEnd: number;
+  pos: Vector;
 }
 
 function buildCleanMapping(code: string): CleanMapping {
@@ -48,6 +190,10 @@ function parsePair(str: string): Vector {
   return m ? { x: parseInt(m[1], 10), y: parseInt(m[2], 10) } : { x: 0, y: 0 };
 }
 
+function posEquals(a: Vector, b: Vector): boolean {
+  return a.x === b.x && a.y === b.y;
+}
+
 function isMultiStepStraight(vx: number, vy: number): boolean {
   const absDx = Math.abs(vx);
   const absDy = Math.abs(vy);
@@ -57,30 +203,18 @@ function isMultiStepStraight(vx: number, vy: number): boolean {
   return Math.max(absDx, absDy) / 2 > 1;
 }
 
-interface ScannedRep {
-  rawStart: number;
-  rawEnd: number;
-  subContent: string;
-  count: number;
-  visited: Vector[];
+function applyRawReplacements(
+  src: string,
+  replacements: Array<{ start: number; end: number; text: string }>
+): string {
+  if (replacements.length === 0) return src;
+  const sorted = [...replacements].sort((a, b) => b.start - a.start);
+  let out = src;
+  for (const r of sorted) {
+    out = out.slice(0, r.start) + r.text + out.slice(r.end);
+  }
+  return out;
 }
-
-interface ScannedMultiStraight {
-  rawStart: number;
-  rawEnd: number;
-  stepX: number;
-  stepY: number;
-  k: number;
-  visited: Vector[];
-}
-
-interface ScannedNodeCoord {
-  rawStart: number;
-  rawEnd: number;
-  pos: Vector;
-}
-
-const MAX_REP_EXPAND = 500;
 
 function scanNVSStructure(code: string): {
   reps: ScannedRep[];
@@ -248,135 +382,4 @@ function scanNVSStructure(code: string): {
   }
 
   return { reps, multiStraights, nodeCoords };
-}
-
-function posEquals(a: Vector, b: Vector): boolean {
-  return a.x === b.x && a.y === b.y;
-}
-
-function applyRawReplacements(
-  src: string,
-  replacements: Array<{ start: number; end: number; text: string }>
-): string {
-  if (replacements.length === 0) return src;
-  const sorted = [...replacements].sort((a, b) => b.start - a.start);
-  let out = src;
-  for (const r of sorted) {
-    out = out.slice(0, r.start) + r.text + out.slice(r.end);
-  }
-  return out;
-}
-
-/**
- * Expands any repetition (`[...]^n`) or multi-step straight vector (`(±2k,0)`, `(0,±2k)`, `(±2k,±2k)`)
- * in `code` that covers `targetGridPos`, then returns all raw character spans matching `targetGridPos`.
- */
-export function expandAndLocateNVS(
-  code: string,
-  targetGridPos: Vector,
-  totalOffset: Vector
-): ExpandLocateResult {
-  const targetRaw: Vector = {
-    x: targetGridPos.x - totalOffset.x,
-    y: targetGridPos.y - totalOffset.y,
-  };
-
-  let working = code;
-  let expanded = false;
-
-  // Pass 1: expand `[...]^n` repetitions covering targetRaw
-  const scan1 = scanNVSStructure(working);
-  const repReplacements: Array<{ start: number; end: number; text: string }> = [];
-  for (const rep of scan1.reps) {
-    if (rep.count > 0 && rep.count <= MAX_REP_EXPAND && rep.visited.some((p) => posEquals(p, targetRaw))) {
-      repReplacements.push({
-        start: rep.rawStart,
-        end: rep.rawEnd,
-        text: rep.subContent.repeat(rep.count),
-      });
-    }
-  }
-  if (repReplacements.length > 0) {
-    working = applyRawReplacements(working, repReplacements);
-    expanded = true;
-  }
-
-  // Pass 2: expand multi-step straight vectors `(±2k, ...)` only when an omitted intermediate node matches targetRaw
-  const scan2 = scanNVSStructure(working);
-  const straightReplacements: Array<{ start: number; end: number; text: string }> = [];
-  for (const ms of scan2.multiStraights) {
-    if (ms.visited.slice(0, -1).some((p) => posEquals(p, targetRaw))) {
-      const unit = `(${ms.stepX},${ms.stepY})`;
-      straightReplacements.push({
-        start: ms.rawStart,
-        end: ms.rawEnd,
-        text: unit.repeat(ms.k),
-      });
-    }
-  }
-  if (straightReplacements.length > 0) {
-    working = applyRawReplacements(working, straightReplacements);
-    expanded = true;
-  }
-
-  // Pass 3: collect all matching coordinate spans on the final expanded code
-  const scanFinal = expanded ? scanNVSStructure(working) : scan2;
-  const spans: CodeHighlightSpan[] = [];
-  for (const nc of scanFinal.nodeCoords) {
-    if (posEquals(nc.pos, targetRaw)) {
-      spans.push({ start: nc.rawStart, end: nc.rawEnd });
-    }
-  }
-
-  return {
-    nextCode: working,
-    expanded,
-    spans,
-  };
-}
-
-export function findAnyNodeNear(
-  paths: Array<Array<{
-    pos: Vector;
-    attr: {
-      isBranch?: boolean;
-      branchOn?: Vector;
-      branchOff?: Vector;
-    };
-  }>>,
-  graph: DrawGraph,
-  gx: number,
-  gy: number,
-  threshold: number = 0.5
-): Vector | null {
-  let best: Vector | null = null;
-  let bestDist = threshold;
-
-  const check = (p: Vector) => {
-    const d = Math.hypot(gx - p.x, gy - p.y);
-    if (d <= bestDist) {
-      bestDist = d;
-      best = { x: p.x, y: p.y };
-    }
-  };
-
-  for (const seg of graph.segments) {
-    check(seg.p1);
-    check(seg.p2);
-  }
-  for (const path of paths) {
-    for (const node of path) {
-      check(node.pos);
-      if (node.attr.isBranch) {
-        if (node.attr.branchOn) {
-          check({ x: node.pos.x + node.attr.branchOn.x, y: node.pos.y + node.attr.branchOn.y });
-        }
-        if (node.attr.branchOff) {
-          check({ x: node.pos.x + node.attr.branchOff.x, y: node.pos.y + node.attr.branchOff.y });
-        }
-      }
-    }
-  }
-
-  return best;
 }
